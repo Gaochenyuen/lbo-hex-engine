@@ -2,6 +2,7 @@
 name = "lbo-host"
 version = "0.1.0"
 edition = "2021"
+build = "build.rs"
 description = "LBO Hex Engine host: embeds Luau game scripts, wires hexfield-render and hexfield-ops, produces lbo."
 
 [features]

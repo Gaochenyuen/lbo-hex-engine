@@ -153,11 +153,11 @@ PNG 等图片通过 `kind = "image"` + `image = "相对 assets 的路径"` 在�
 - `lbo` 是完整运行时，必须显式拿到内容根（`--data` / `LBO_DATA_ROOT`）。
 - 无参数运行 `lbo` 只生成 `starter`，不读取 `game.json`。
 - starter 平台相关：
-  - Linux：`starter`（POSIX sh）
-  - macOS：`starter.command`
-  - Windows：`starter.cmd`
-- starter 读取自身目录的 `game.json`，硬编码生成时 lbo 的绝对路径，并追加
-  `--data <自身目录>`。
+  - Linux：`starter`（原生 ELF）
+  - Windows：`starter.exe`（GUI 子系统）
+  - macOS：`starter.app`（原生 Mach-O 应用包）
+- starter 是原生程序，不打开额外终端/控制台；它读取自身目录的 `game.json`，
+  硬编码生成时 lbo 的绝对路径，并追加 `--data <自身目录>`。
 - 同一台机器可以只保留一份 lbo，把多个 starter 复制到多个游戏目录。
 - lbo 移动位置后需要重新生成 starter。
 

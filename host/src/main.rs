@@ -6,9 +6,8 @@
 //! - `lbo shot`：离屏截图。
 //! - `lbo shortcut`：生成指向本二进制的系统原生快捷方式（Linux/Windows/macOS）。
 //!
-//! 启动器不依赖 Python/cargo：自动在可执行文件附近、当前目录和祖先目录中
-//! 寻找含 `game/` + `assets/` 的内容根；Linux 下按会话设置 Wayland/X11，
-//! Wayland 启动失败时自动用 X11 重试。
+//! 无参数运行只生成原生 starter；lbo 运行必须显式 `--data`/`LBO_DATA_ROOT`。
+//! Linux 下按会话设置 Wayland/X11，Wayland 启动失败时自动用 X11 重试。
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bind;

@@ -3,5 +3,5 @@ __pycache__/
 *.pyc
 /lbo-build.json
 /starter
-/starter.cmd
-/starter.command
+/starter.exe
+/starter.app/

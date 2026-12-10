@@ -176,11 +176,11 @@ cd /path/to/my-game
 starter 文件名：
 
 - Linux：`starter`
-- macOS：`starter.command`
-- Windows：`starter.cmd`
+- Windows：`starter.exe`（GUI 子系统，无控制台）
+- macOS：`starter.app`（原生应用包）
 
 starter 会读取所在目录的 `game.json`，使用生成时硬编码的 lbo 绝对路径启动
-游戏，并把自身的参数透传给 lbo。
+游戏，并把自身的参数透传给 lbo。starter 是原生程序，不会打开额外终端/控制台。
 
 lbo 移动位置后，需要重新生成 starter。
 

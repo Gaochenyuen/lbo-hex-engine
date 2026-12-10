@@ -293,7 +293,7 @@ fn generate_starter(args: &[String]) {
             println!("{}", path.display());
             eprintln!(
                 "starter 已生成：把它复制到游戏目录，运行它即可启动游戏。\n\
-                 硬编码的 lbo：{}",
+                 starter 使用的 lbo：{}",
                 std::env::current_exe()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| "<unknown>".into())

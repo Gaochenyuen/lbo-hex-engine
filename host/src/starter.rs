@@ -1,15 +1,18 @@
 //! 生成原生 starter。
 //!
 //! 构建时 `build.rs` 把 `starter_stub.rs` 编译成极小的原生模板，并嵌入 lbo。
-//! 运行 `lbo` 时只复制模板、写入 lbo 的绝对路径，不调用编译器。
+//! 不调用编译器。
 //!
-//! - Linux：`starter`（ELF）
-//! - Windows：`starter.exe`（GUI 子系统，无控制台）
-//! - macOS：`starter.app`（原生 Mach-O + Info.plist，不打开终端）
+//! - Linux：`starter`（ELF），在二进制内嵌 lbo 路径；
+//! - Windows：`starter.exe`（GUI 子系统，无控制台），同样内嵌路径；
+//! - macOS：`starter.app`，路径写入 `Contents/Resources/lbo.path`。
+//!   Mach-O 二进制保持模板原样，避免改写已签名的代码页导致签名失效。
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "macos"))]
 const MAGIC: &[u8] = b"LBO-STARTER-PATH-V1";
+#[cfg(not(target_os = "macos"))]
 const SLOT_LEN: usize = 4096;
 
 #[cfg(target_os = "windows")]
@@ -46,6 +49,11 @@ pub fn generate(out_dir: &Path) -> Result<PathBuf, String> {
     if lbo.contains(['\n', '\r']) {
         return Err("lbo 路径包含换行，无法写入 starter".into());
     }
+    // macOS 上不能改写 Mach-O：ld64 会写入 ad-hoc 代码签名，任何代码页修改都会
+    // 让签名失效。路径改用应用包内的文本 sidecar，模板二进制原样复制。
+    #[cfg(target_os = "macos")]
+    let template: &[u8] = TEMPLATE;
+    #[cfg(not(target_os = "macos"))]
     let template = patch(TEMPLATE, &lbo)?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("创建目录失败：{e}"))?;
 
@@ -56,10 +64,15 @@ pub fn generate(out_dir: &Path) -> Result<PathBuf, String> {
             std::fs::remove_dir_all(&app).map_err(|e| format!("清理旧 starter.app 失败：{e}"))?;
         }
         let macos = app.join("Contents/MacOS");
+        let resources = app.join("Contents/Resources");
         std::fs::create_dir_all(&macos).map_err(|e| format!("创建 starter.app 失败：{e}"))?;
+        std::fs::create_dir_all(&resources).map_err(|e| format!("创建 starter.app 失败：{e}"))?;
         let binary = macos.join("starter");
         std::fs::write(&binary, template).map_err(|e| format!("写入 starter 失败：{e}"))?;
         set_executable(&binary)?;
+        // 与可执行文件分离，写入路径不会改变 Mach-O 代码页或已有签名。
+        std::fs::write(resources.join("lbo.path"), lbo.as_bytes())
+            .map_err(|e| format!("写入 lbo.path 失败：{e}"))?;
         let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                      <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
                      \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -88,6 +101,7 @@ pub fn generate(out_dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn patch(template: &[u8], lbo: &str) -> Result<Vec<u8>, String> {
     let position = template
         .windows(MAGIC.len())

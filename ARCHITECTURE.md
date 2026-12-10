@@ -40,7 +40,7 @@ LBO = **L**uau + **B**evy + **O**perators。
 - **运行时边界**：`lbo` 通过显式 `--data` 或 `LBO_DATA_ROOT` 读取内容根，
   不根据自身位置自动猜测游戏。
 - **玩家入口**：`lbo` 生成一个极小的 `starter`；starter 读取所在游戏目录的
-  `game.json`，用生成时硬编码的 lbo 路径启动游戏。
+  `game.json`，用生成时记录的 lbo 路径启动游戏。
 
 ## 3. 组件
 
@@ -157,7 +157,10 @@ PNG 等图片通过 `kind = "image"` + `image = "相对 assets 的路径"` 在�
   - Windows：`starter.exe`（GUI 子系统）
   - macOS：`starter.app`（原生 Mach-O 应用包）
 - starter 是原生程序，不打开额外终端/控制台；它读取自身目录的 `game.json`，
-  硬编码生成时 lbo 的绝对路径，并追加 `--data <自身目录>`。
+  使用生成时 lbo 的绝对路径，并追加 `--data <自身目录>`。
+- Linux/Windows 把 lbo 路径嵌在 starter 二进制内；macOS 写入
+  `starter.app/Contents/Resources/lbo.path`。macOS 不改写 Mach-O，避免破坏
+  ld64 写入的 ad-hoc 代码签名。
 - 同一台机器可以只保留一份 lbo，把多个 starter 复制到多个游戏目录。
 - lbo 移动位置后需要重新生成 starter。
 

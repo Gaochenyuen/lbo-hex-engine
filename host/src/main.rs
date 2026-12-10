@@ -1,57 +1,555 @@
-//! lbo-host：Luau 游戏宿主。
+//! lbo-host：Luau 游戏宿主，同时是玩家侧的原生启动器。
 //!
 //! 模式：
-//! - `lbo headless [--game DIR]`：stdin/stdout JSON 行协议，驱动游戏命令与快照
-//!   （差分测试与无头模拟用）。
-//! - `lbo run [--game DIR]`：窗口模式（Bevy 引擎 + Luau 帧桥接）。
+//! - `lbo` / `lbo run`：窗口模式（Bevy 引擎 + Luau 帧桥接）。默认模式。
+//! - `lbo headless`：stdin/stdout JSON 行协议（差分测试与无头模拟）。
+//! - `lbo shot`：离屏截图。
+//! - `lbo shortcut`：生成指向本二进制的系统原生快捷方式（Linux/Windows/macOS）。
+//!
+//! 启动器不依赖 Python/cargo：自动在可执行文件附近、当前目录和祖先目录中
+//! 寻找含 `game/` + `assets/` 的内容根；Linux 下按会话设置 Wayland/X11，
+//! Wayland 启动失败时自动用 X11 重试。
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bind;
 mod lua;
 mod window;
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::process::Command;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = args.first().map(|s| s.as_str()).unwrap_or("run");
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("lbo {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
 
-    // 数据根：--data > 环境变量 > 可执行文件所在仓库根（target/<profile>/lbo 上溯 3 层）
-    let root = arg_value(&args, "--data")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("LBO_DATA_ROOT").ok().map(PathBuf::from))
-        .unwrap_or_else(executable_root);
+    let mode = detect_mode(&args);
+    let root = resolve_data_root(&args);
     std::env::set_var("LBO_DATA_ROOT", &root);
 
-    // 默认从数据根下取 game/ 与 assets/，桌面快捷方式从任意工作目录启动也能找到。
+    if mode == "shortcut" {
+        shortcut(&root, &args);
+        return;
+    }
+
+    // 默认从数据根下取 game/ 与 assets/；快捷方式从任意工作目录启动也能找到。
     let game_dir = arg_value(&args, "--game")
-        .map(PathBuf::from)
+        .map(|p| absolutize(PathBuf::from(p)))
         .unwrap_or_else(|| root.join("game"));
     let assets = arg_value(&args, "--assets")
-        .map(PathBuf::from)
+        .map(|p| absolutize(PathBuf::from(p)))
         .unwrap_or_else(|| root.join("assets"));
+    ensure_content(&root, &game_dir, &assets);
+
+    if std::env::var_os("LBO_RELAUNCHED").is_none() {
+        apply_backend_arg(&args);
+    }
+    apply_game_args(&args);
+    maybe_relaunch_for_backend(mode, &args);
     init_logging(mode == "run");
     match mode {
         "headless" => headless(&game_dir),
-        "shot" => shot(&game_dir, &args),
+        "shot" => shot(&game_dir, &assets, &args),
         "run" => window::run(&game_dir, &assets),
         other => {
-            eprintln!("未知模式 {other}；用法: lbo headless|run [--game DIR] [--data ROOT]");
+            eprintln!("未知模式 {other}；用 --help 查看用法。");
             std::process::exit(2);
         }
     }
 }
 
-/// 可执行文件位于 `<repo>/target/<profile>/lbo` 时返回仓库根；否则返回当前目录。
-fn executable_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            if root.join("game").is_dir() || root.join("assets").is_dir() {
-                return root.to_path_buf();
+/// 第一个参数是已知模式时使用它；否则默认 run（允许 `lbo --data DIR`）。
+fn detect_mode(args: &[String]) -> &str {
+    match args.first().map(String::as_str) {
+        Some("run") => "run",
+        Some("headless") => "headless",
+        Some("shot") => "shot",
+        Some("shortcut") => "shortcut",
+        Some(other) if !other.starts_with('-') => {
+            eprintln!("未知模式 {other}；用 --help 查看用法。");
+            std::process::exit(2);
+        }
+        _ => "run",
+    }
+}
+
+/// 数据根：--data > LBO_DATA_ROOT > --game/--assets 的父目录 >
+/// 可执行文件所在目录及祖先 > 当前目录及祖先。
+fn resolve_data_root(args: &[String]) -> PathBuf {
+    if let Some(p) = arg_value(args, "--data") {
+        return absolutize(PathBuf::from(p));
+    }
+    if let Ok(p) = std::env::var("LBO_DATA_ROOT") {
+        if !p.is_empty() {
+            return absolutize(PathBuf::from(p));
+        }
+    }
+    for key in ["--game", "--assets"] {
+        if let Some(p) = arg_value(args, key) {
+            let path = absolutize(PathBuf::from(p));
+            if let Some(parent) = path.parent() {
+                if is_content_root(parent) {
+                    return parent.to_path_buf();
+                }
             }
         }
     }
+    if let Ok(exe) = std::env::current_exe() {
+        // ancestors 的第一个是文件本身；skip(1) 从可执行文件所在目录开始。
+        for dir in exe.ancestors().skip(1).take(8) {
+            if is_content_root(dir) {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for dir in cwd.ancestors().take(8) {
+            if is_content_root(dir) {
+                return dir.to_path_buf();
+            }
+        }
+        return cwd;
+    }
     PathBuf::from(".")
+}
+
+fn is_content_root(path: &Path) -> bool {
+    path.join("game").is_dir() && path.join("assets").is_dir()
+}
+
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
+fn ensure_content(root: &Path, game_dir: &Path, assets: &Path) {
+    if !game_dir.is_dir() {
+        eprintln!(
+            "找不到游戏脚本目录：{}\n\
+             数据根：{}\n\
+             用法：lbo [run] [--data DIR] [--game DIR] [--assets DIR]\n\
+             若刚下载：请把 lbo 放到内容仓库根目录，或设置 LBO_DATA_ROOT。",
+            game_dir.display(),
+            root.display()
+        );
+        std::process::exit(2);
+    }
+    if !assets.is_dir() {
+        eprintln!(
+            "找不到美术资源目录：{}\n\
+             数据根：{}\n\
+             用法：lbo [run] [--data DIR] [--assets DIR]",
+            assets.display(),
+            root.display()
+        );
+        std::process::exit(2);
+    }
+}
+
+/// 命令行 --backend 覆盖；未指定时交给 maybe_relaunch_for_backend 按会话自动选择。
+fn apply_backend_arg(args: &[String]) {
+    let Some(value) = arg_value(args, "--backend") else {
+        return;
+    };
+    match value.as_str() {
+        "x11" | "wayland" => {
+            std::env::remove_var("LBO_BACKEND_NATIVE");
+            std::env::set_var("WINIT_UNIX_BACKEND", value);
+        }
+        "auto" => {
+            std::env::remove_var("LBO_BACKEND_NATIVE");
+            std::env::remove_var("WINIT_UNIX_BACKEND");
+        }
+        "native" => {
+            std::env::remove_var("WINIT_UNIX_BACKEND");
+            std::env::set_var("LBO_BACKEND_NATIVE", "1");
+        }
+        other => {
+            eprintln!("无效的 --backend {other}（可选 auto/x11/wayland/native）");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 把常用启动参数转成 Luau 宿主读取的环境变量。
+fn apply_game_args(args: &[String]) {
+    if let Some(value) = arg_value(args, "--start") {
+        std::env::set_var("LBO_START_OP", value);
+    }
+    if let Some(value) = arg_value(args, "--seed") {
+        std::env::set_var("LBO_START_SEED", value);
+    }
+    if let Some(value) = arg_value(args, "--ai") {
+        std::env::set_var("LBO_AI", value);
+    }
+}
+
+/// Linux 下按当前会话选择窗口后端；Wayland 失败时用子进程回退 X11。
+///
+/// 用子进程而不是在当前进程里切换，是因为 winit/Bevy 的后端选择发生在进程
+/// 初始化阶段，失败后无法在同一进程重新初始化。
+#[cfg(target_os = "linux")]
+fn maybe_relaunch_for_backend(mode: &str, args: &[String]) {
+    if mode != "run" || std::env::var_os("LBO_RELAUNCHED").is_some() {
+        return;
+    }
+    if std::env::var_os("WINIT_UNIX_BACKEND").is_some()
+        || std::env::var_os("LBO_BACKEND_NATIVE").is_some()
+    {
+        return;
+    }
+
+    let session_type = std::env::var("XDG_SESSION_TYPE")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let wayland = std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let x11 = std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+
+    if session_type == "x11" || (!wayland && x11) {
+        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        return;
+    }
+    if session_type != "wayland" && !wayland {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    std::env::set_var("WINIT_UNIX_BACKEND", "wayland");
+    std::env::set_var("LBO_RELAUNCHED", "1");
+    eprintln!("尝试 Wayland 后端…");
+    match Command::new(&exe).args(args).status() {
+        Ok(status) if status.success() => std::process::exit(0),
+        _ => {
+            eprintln!("Wayland 启动失败，回退 X11 重试（详见 logs/lbo.log）");
+            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+            let code = Command::new(&exe)
+                .args(args)
+                .status()
+                .ok()
+                .and_then(|status| status.code())
+                .unwrap_or(1);
+            std::process::exit(code);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_relaunch_for_backend(_mode: &str, _args: &[String]) {}
+
+fn print_help() {
+    println!(
+        "lbo {version} — Spearhead Regiments 原生启动器\n\
+         \n\
+         用法：\n\
+           lbo                         启动游戏（窗口模式）\n\
+           lbo run [--data DIR]        显式进入窗口模式\n\
+           lbo headless [--game DIR]   无头 JSON 行协议（测试）\n\
+           lbo shot [--out FILE]       离屏截图\n\
+           lbo shortcut [--out DIR]    生成指向本程序的系统快捷方式\n\
+         \n\
+         内容根：--data > LBO_DATA_ROOT > 程序所在/当前目录附近的 game+assets\n\
+         窗口后端：--backend auto|x11|wayland|native（也可设 WINIT_UNIX_BACKEND）\n\
+         开局参数：--start OP --seed N --ai v2|legacy\n\
+         例如：\n\
+           lbo --data /games/spearhead-regiments\n\
+           lbo shortcut --out ~/Desktop\n",
+        version = env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// 生成系统原生快捷方式，内部保存 lbo 的绝对路径，可移动到任意目录。
+fn shortcut(root: &Path, args: &[String]) {
+    let raw_name = arg_value(args, "--name").unwrap_or_else(|| "Spearhead Regiments".into());
+    let name = sanitize_name(&raw_name);
+    let out = arg_value(args, "--out");
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("无法定位 lbo 可执行文件");
+        std::process::exit(1);
+    };
+    let exe = absolutize(exe);
+    if !is_content_root(root) {
+        eprintln!(
+            "提示：{} 不是完整内容根；快捷方式仍会生成，工作目录设为该路径。",
+            root.display()
+        );
+    }
+    match create_shortcut(root, &exe, &name, out.as_deref()) {
+        Ok(path) => {
+            println!("{}", path.display());
+            eprintln!("快捷方式已生成，可移动到任意目录；它指向 {}", exe.display());
+        }
+        Err(err) => {
+            eprintln!("生成快捷方式失败：{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn create_shortcut(
+    root: &Path,
+    exe: &Path,
+    name: &str,
+    out: Option<&str>,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        return linux_shortcut(root, exe, name, out);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows_shortcut(root, exe, name, out);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos_shortcut(root, exe, name, out);
+    }
+    #[allow(unreachable_code)]
+    Err(format!("当前平台不支持快捷方式：{}", std::env::consts::OS))
+}
+
+fn sanitize_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\n' | '\r' | '\t' => ' ',
+            _ => c,
+        })
+        .collect();
+    if cfg!(target_os = "windows") {
+        out = out
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+                _ => c,
+            })
+            .collect();
+        out = out.trim_end_matches(&[' ', '.'][..]).to_string();
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Spearhead Regiments".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn shortcut_dir(root: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_DESKTOP_DIR") {
+        if !dir.is_empty() {
+            return absolutize(PathBuf::from(dir));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let desktop = home.join("Desktop");
+    if desktop.is_dir() {
+        desktop
+    } else {
+        root.to_path_buf()
+    }
+}
+
+fn shortcut_path(root: &Path, name: &str, suffix: &str, out: Option<&str>) -> PathBuf {
+    if let Some(out) = out {
+        let path = absolutize(PathBuf::from(out));
+        if path.is_dir() || path.extension().is_none() {
+            return path.join(format!("{name}{suffix}"));
+        }
+        return path;
+    }
+    shortcut_dir(root).join(format!("{name}{suffix}"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_shortcut(root: &Path, exe: &Path, name: &str, out: Option<&str>) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = shortcut_path(root, name, ".desktop", out);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name={name}\n\
+         Name[zh_CN]=矛头部队\n\
+         Comment=Spearhead Regiments LBO\n\
+         Exec={exe}\n\
+         Path={root}\n\
+         Icon=applications-games\n\
+         Terminal=false\n\
+         StartupNotify=true\n\
+         StartupWMClass=lbo\n\
+         Categories=Game;StrategyGame;\n",
+        exe = desktop_quote(&exe.display().to_string()),
+        root = root.display()
+    );
+    std::fs::write(&path, content).map_err(|e| format!("写入失败：{e}"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置权限失败：{e}"))?;
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_quote(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$")
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shortcut(
+    root: &Path,
+    exe: &Path,
+    name: &str,
+    out: Option<&str>,
+) -> Result<PathBuf, String> {
+    let path = shortcut_path(root, name, ".lnk", out);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $ws = New-Object -ComObject WScript.Shell\n\
+         $s = $ws.CreateShortcut({path})\n\
+         $s.TargetPath = {exe}\n\
+         $s.WorkingDirectory = {root}\n\
+         $s.Description = 'Spearhead Regiments LBO'\n\
+         $s.Save()\n",
+        path = ps_quote(&path.display().to_string()),
+        exe = ps_quote(&exe.display().to_string()),
+        root = ps_quote(&root.display().to_string())
+    );
+    let tmp = std::env::temp_dir().join(format!("lbo-shortcut-{}.ps1", std::process::id()));
+    // Windows PowerShell 5 对无 BOM 的 UTF-8 非 ASCII 路径可能按 ANSI 读取。
+    let _ = std::fs::write(&tmp, format!("\u{feff}{script}"));
+    let made = ["powershell", "pwsh"].iter().any(|ps| {
+        Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&tmp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    });
+    let _ = std::fs::remove_file(&tmp);
+    if made && path.is_file() {
+        return Ok(path);
+    }
+
+    // 没有可用的 PowerShell 时退化为原生 .cmd 启动器（仍然不依赖 Python）。
+    let fallback = path.with_extension("cmd");
+    let content = format!(
+        "@echo off\r\ncd /d \"{}\"\r\nstart \"\" \"{}\"\r\n",
+        root.display(),
+        exe.display()
+    );
+    std::fs::write(&fallback, content).map_err(|e| format!("写入失败：{e}"))?;
+    Ok(fallback)
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(value: &str) -> String {
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_shortcut(
+    root: &Path,
+    exe: &Path,
+    name: &str,
+    out: Option<&str>,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = shortcut_path(root, name, ".app", out);
+    if path.exists() {
+        return Err(format!("{} 已存在；请换 --name 或先移除旧应用包", path.display()));
+    }
+    let macos = path.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).map_err(|e| format!("创建应用包失败：{e}"))?;
+    let launcher = macos.join("launch");
+    let script = format!(
+        "#!/bin/sh\nLBO_DATA_ROOT={root}\nexport LBO_DATA_ROOT\nexec {exe}\n",
+        root = shell_quote(&root.display().to_string()),
+        exe = shell_quote(&exe.display().to_string())
+    );
+    std::fs::write(&launcher, script).map_err(|e| format!("写入启动脚本失败：{e}"))?;
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置权限失败：{e}"))?;
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>CFBundleName</key><string>{name}</string>\n\
+           <key>CFBundleDisplayName</key><string>{name}</string>\n\
+           <key>CFBundleIdentifier</key><string>org.spearhead.regiments.lbo</string>\n\
+           <key>CFBundleVersion</key><string>1</string>\n\
+           <key>CFBundleShortVersionString</key><string>1.0</string>\n\
+           <key>CFBundlePackageType</key><string>APPL</string>\n\
+           <key>CFBundleExecutable</key><string>launch</string>\n\
+           <key>LSMinimumSystemVersion</key><string>10.13</string>\n\
+           <key>NSHighResolutionCapable</key><true/>\n\
+         </dict>\n\
+         </plist>\n",
+        name = xml_escape(name)
+    );
+    std::fs::write(path.join("Contents/Info.plist"), plist)
+        .map_err(|e| format!("写入 Info.plist 失败：{e}"))?;
+    Ok(path)
 }
 
 /// 窗口模式日志：桌面快捷方式/启动器下 stderr 通常丢失，统一落盘到 logs/lbo.log，
@@ -95,7 +593,7 @@ fn init_logging(redirect_stderr: bool) {
 }
 
 /// 离屏截图：构造局面 → WorldView → 引擎无头渲染 PNG。
-fn shot(game_dir: &PathBuf, args: &[String]) {
+fn shot(game_dir: &PathBuf, assets: &Path, args: &[String]) {
     let vm = lua::GameVm::new(game_dir).unwrap_or_else(|e| {
         eprintln!("加载游戏失败: {e}");
         std::process::exit(1);
@@ -104,7 +602,6 @@ fn shot(game_dir: &PathBuf, args: &[String]) {
     let seed: u64 = arg_value(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(42);
     let viewer = arg_value(args, "--viewer").unwrap_or_else(|| "Player".into());
     let out = arg_value(args, "--out").unwrap_or_else(|| "/tmp/lbo_shot.png".into());
-    let assets = arg_value(args, "--assets").unwrap_or_else(|| "assets".into());
     let req = serde_json::json!({"module": "shot_view", "op": op, "seed": seed, "viewer": viewer});
     let v = vm.command("eval", &req);
     if let Some(err) = v.get("err") {
@@ -118,7 +615,7 @@ fn shot(game_dir: &PathBuf, args: &[String]) {
         });
     let cfg = hexfield_render::config::EngineConfig { width: 1600, height: 900, ..Default::default() };
     let (app, tick) = hexfield_render::headless::scene(
-        view, cfg, PathBuf::from(&out), Some(PathBuf::from(&assets)));
+        view, cfg, PathBuf::from(&out), Some(assets.to_path_buf()));
     hexfield_render::headless::run(app, tick);
     println!("截图: {out}");
 }

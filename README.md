@@ -57,24 +57,33 @@ Windows/macOS 的默认 `cargo build` 失败；因此它由 `build.py` 按会话
 
 ## 运行
 
-编译产物本身是通用宿主，需要内容仓库提供 `game/`、`assets/`、`maps/`、`units/`：
+`lbo` 不只是宿主，也是玩家侧的原生启动器：它会自动寻找附近同时含 `game/` 与
+`assets/` 的内容根，按 Linux 会话选择 Wayland/X11，并在 Wayland 失败时回退 X11。
+不需要 Python、cargo、`run.py` 或其它解释器。
 
 ```bash
-# 在内容仓库中（推荐，run.py 会自动找到本仓库 target/<profile>/lbo）
-python3 run.py
+# 构建并直接放到内容仓库根目录（推荐）
+python3 build.py --out ../spearhead-regiments/lbo
 
-# 或直接指定二进制
-python3 run.py --lbo ../spearhead-regiments-engine/target/release/lbo
-
-# 直接运行二进制（必须显式给内容路径）
-./target/release/lbo run \
-  --game ../spearhead-regiments/game \
-  --data ../spearhead-regiments \
-  --assets ../spearhead-regiments/assets
+cd ../spearhead-regiments
+./lbo                          # 窗口模式，默认进入主菜单
+./lbo --start new_deploy --seed 7
+./lbo --backend x11            # 强制 X11
+./lbo shortcut                 # 生成原生快捷方式（指向 lbo，可移动）
 ```
 
-内容仓库的 `run.py` 只负责启动，不编译；构建永远发生在本仓库的 `build.py`。
-`--lbo` / `LBO_BIN` / `LBO_ENGINE_ROOT` 的优先级和行为见内容仓库 README。
+也可以把 `lbo` 放在任意位置，显式指定内容根：
+
+```bash
+./target/release/lbo --data ../spearhead-regiments
+# 或 LBO_DATA_ROOT=../spearhead-regiments ./target/release/lbo
+```
+
+`--data` > `LBO_DATA_ROOT` > `--game/--assets` 父目录 > 可执行文件附近 >
+当前目录附近。内容根需要同时含 `game/` 与 `assets/`。
+
+`lbo shortcut` 按系统生成 `.desktop` / `.lnk` / `.app`，内部保存 `lbo` 的绝对
+路径和内容根工作目录；快捷方式可以移动到任意目录，不依赖 Python。
 
 ## 测试
 
@@ -104,19 +113,19 @@ cargo run --release
 
 ```
 build.py             系统/会话感知构建器（唯一编译入口）
+host/                Luau 宿主 + 原生启动器（lbo）
 test.py              测试入口（自动指向内容仓库 assets）
 Cargo.toml           workspace
 hexfield/ops/        通用算子库
 hexfield/render/     通用 Bevy 渲染引擎
-host/                Luau 宿主与 lbo 二进制
 tests/oracle/        算子差分 crate
 target/              cargo 产物（git 忽略）
 ```
 
 ## 相关仓库
 
-- `spearhead-regiments`：美术资产、地图、单位数据、Luau 规则/UI/AI、`run.py`、
-  `desktop.py`、差分测试。
+- `spearhead-regiments`：美术资产、地图、单位数据、Luau 规则/UI/AI、差分测试，
+  发行时放入 `lbo`。
 - `spearhead-regiments-codex`：旧版参考实现，只读 oracle。
 
 ## License

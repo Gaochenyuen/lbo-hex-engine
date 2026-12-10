@@ -14,8 +14,8 @@
   python3 build.py --json              # 最后一行输出机器可读结果
   python3 build.py --dry-run           # 只打印构建命令
 
-编译产物默认在 `<本仓库>/target/<profile>/lbo`；内容仓库的 run.py 会按约定
-查找它，也可以把路径通过 --lbo / LBO_BIN 指给 run.py。
+编译产物默认在 `<本仓库>/target/<profile>/lbo`。发行时用 --out 把它放到
+内容仓库根目录（例如 `--out ../spearhead-regiments/lbo`）；`lbo` 自己会定位内容。
 """
 from __future__ import annotations
 
@@ -219,6 +219,9 @@ def copy_out(src: Path, out: str) -> Path:
     dest = Path(out).expanduser()
     if dest.is_dir() or str(out).endswith((os.sep, "/", "\\")):
         dest = dest / BIN_NAME
+    elif os.name == "nt" and dest.suffix == "" and not dest.exists():
+        # Windows 上 --out .../lbo 也产出可双击的 lbo.exe。
+        dest = dest.with_suffix(".exe")
     dest = dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
@@ -355,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
             "seconds": round(elapsed, 2),
         }
     )
-    # 方便 run.py / 脚本记录这次构建针对的系统与会话；不影响运行。
+    # 记录这次构建针对的系统与会话；不影响运行。
     try:
         meta = target_dir / "lbo-build.json"
         meta.parent.mkdir(parents=True, exist_ok=True)

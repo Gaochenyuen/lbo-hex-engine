@@ -9,8 +9,7 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 ┌──────────────── spearhead-regiments（内容仓库） ────────────────┐
 │ game/**.luau   规则/内容/UI/AI                                  │
 │ assets/ maps/ units/  美术与内容数据                            │
-│ run.py         启动已构建的 lbo（不编译）                       │
-│ desktop.py     生成当前系统的快捷方式                           │
+│ lbo            原生启动器（内容定位/后端选择/快捷方式）         │
 └──────────────────────────────┬──────────────────────────────────┘
                                │ --game/--data/--assets
 ┌──────────────────────────────▼──────────────────────────────────┐
@@ -25,7 +24,7 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 - **本仓库**是通用后端：`hexfield-ops`/`hexfield-render` 不依赖任何具体游戏规则，
   宿主 `lbo-host` 负责把两者接到 Luau。
 - 两边通过 `--game`、`--assets`、`--data` 或 `LBO_DATA_ROOT` 关联，没有隐式相对路径；
-  内容仓库的 `run.py` 负责给出绝对路径。
+  `lbo` 自身负责内容定位与内容根绝对路径。
 
 ## 2. 协作协议
 
@@ -82,7 +81,8 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 
 ### `host`
 
-- `main.rs`：`run` / `headless` / `shot` 模式，日志，数据根解析。
+- `main.rs`：`run` / `headless` / `shot` / `shortcut` 模式，原生启动器，数据根解析，
+  Linux 后端选择与 Wayland→X11 回退。
 - `lua.rs`：Luau VM、模块加载、宿主 API（日志、数据文件、JSON）。
 - `bind.rs`：`ops.*` 批量算子绑定。
 - `window.rs`：Bevy ↔ Luau 帧循环、输入/UI 动作、视图/UI revision 缓存。
@@ -104,7 +104,7 @@ cd tests/oracle && cargo run --release
 - Linux Wayland 会话启用 `wayland` 特性，X11 会话构建 X11 后端；
 - Windows/macOS 使用原生后端；
 - 输出 `target/<profile>/lbo`，可 `--out` 复制到任意路径；
-- 不启动游戏、不读写存档。启动由内容仓库 `run.py` 负责。
+- 不启动游戏、不读写存档。启动、内容定位和快捷方式由 `lbo` 自身负责。
 
 直接 `cargo build` 仍可用于开发，但不会自动加入 Wayland 支持；跨平台交付请用
 `python3 build.py`。

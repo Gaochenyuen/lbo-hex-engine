@@ -15,11 +15,16 @@ use hexfield_render::{
     ViewFrame,
 };
 use mlua::{LuaSerdeExt, Value};
+use crate::game::{ContentRoot, GameManifest};
 use std::path::Path;
 use std::sync::Mutex;
 
 #[derive(Resource)]
 pub struct LuaBridge(pub Mutex<crate::lua::GameVm>);
+
+/// 清单中的窗口标题，避免把游戏名称写死在窗口系统里。
+#[derive(Resource)]
+struct WindowTitle(String);
 
 /// 已应用的脚本帧版本：世界视图与 UI 独立按需拉取；同 scene_revision 复用静态 MapView。
 #[derive(Resource, Default)]
@@ -92,8 +97,8 @@ fn fetch_frames(
     }
 }
 
-pub fn run(game_dir: &Path, assets: &Path) {
-    let vm = match crate::lua::GameVm::new(game_dir) {
+pub fn run(entry: &Path, assets: &Path, root: &Path, manifest: &GameManifest) {
+    let vm = match crate::lua::GameVm::new(entry, root, manifest) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("加载游戏失败: {e}");
@@ -101,7 +106,12 @@ pub fn run(game_dir: &Path, assets: &Path) {
         }
     };
     // 字母键交给游戏快捷键（S 补给 / D 招募 / F 聚焦等），镜头用方向键/拖动。
-    let cfg = EngineConfig { width: 1600, height: 900, camera_wasd: false, ..default() };
+    let cfg = EngineConfig {
+        width: manifest.window_width.unwrap_or(1600),
+        height: manifest.window_height.unwrap_or(900),
+        camera_wasd: false,
+        ..default()
+    };
     let mut app = app::window(cfg, Some(assets.to_path_buf()), default());
     let empty: WorldView = serde_json::from_value(serde_json::json!({
         "revision": 0, "scene_revision": 0,
@@ -110,15 +120,19 @@ pub fn run(game_dir: &Path, assets: &Path) {
     app.insert_resource(ViewFrame::new(empty))
         .init_resource::<AppliedRevision>()
         .insert_resource(LuaBridge(Mutex::new(vm)))
+        .insert_resource(WindowTitle(manifest.title().to_string()))
+        .insert_resource(manifest.clone())
+        .insert_resource(ContentRoot(root.to_path_buf()))
+        .add_plugins(crate::model_pack::RuntimeModelsPlugin)
         .add_systems(Startup, (initial_frames, set_window_title))
         .add_systems(Update, bridge);
     app.run();
 }
 
-/// 启动时设置窗口标题（引擎默认标题是通用名 Hexfield）。
-fn set_window_title(mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+/// 启动时按游戏清单设置窗口标题（引擎默认标题是通用名 Hexfield）。
+fn set_window_title(title: Res<WindowTitle>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
     if let Ok(mut window) = windows.single_mut() {
-        window.title = "矛头部队 — Spearhead Regiments".into();
+        window.title = title.0.clone();
     }
 }
 

@@ -1,17 +1,43 @@
 # hexfield / LBO — Rust 后端
 
-《Spearhead Regiments》LBO 重构版的 Rust 后端项目，包含：
+LBO（Luau + Bevy + Operators）通用运行时与 Rust 后端。同一个 `lbo` 二进制可按
+各内容仓库的 `game.json` 服务多个不同游戏；《Spearhead Regiments》是第一个内容包。
 
 | 部分 | crate | 职责 |
 |---|---|---|
 | 通用算子库 | `hexfield/ops` | 六角几何、批量寻路、LOS、视野、搜索、确定性 RNG；无游戏内容 |
 | 通用渲染引擎 | `hexfield/render` | Bevy 0.16 六角世界、模型/地形/特效/兵牌、声明式 UI；只消费 `WorldView`/`UiTree` |
-| 游戏宿主 | `host` | 嵌入 Luau VM，桥接引擎与算子，产出 `lbo` 可执行文件 |
+| 游戏宿主 | `host` | 嵌入 Luau VM、读取 `game.json`、桥接引擎与算子，产出 `lbo` |
 | 差分 oracle | `tests/oracle` | 算子内核与旧参考实现逐位对拍（独立 crate，workspace 已 exclude） |
 
-**本仓库不含美术/地图/单位/Luau 内容。** 游戏内容与启动脚本在独立的
-`spearhead-regiments` 内容仓库中；`lbo` 运行时通过 `--game` / `--assets` /
-`--data` 或 `LBO_DATA_ROOT` 指向内容仓库。
+**本仓库不含美术/地图/单位/Luau 内容。** 每个游戏内容仓库有自己的
+`game.json`（入口、assets、窗口/快捷方式名、启动默认值、模型包、host ABI）。
+`lbo` 通过 `--data` / `LBO_DATA_ROOT` 指定内容根，或自动在可执行文件/当前目录附近
+寻找 `game.json`；不需要为每个游戏编译 Rust。
+
+### 多游戏清单
+
+```json
+{
+  "format": "lbo-game",
+  "host_abi": 1,
+  "id": "my-game",
+  "name": "My Game",
+  "entry": "scripts/main.luau",
+  "assets": "assets",
+  "start": { "op": "menu", "seed": 1, "ai": "v1" },
+  "models": {
+    "kind": "hvm",
+    "dir": "assets/models",
+    "bindings": { "Tank": { "0": "tank.hvm" } }
+  }
+}
+```
+
+Luau 侧通过 `host.game` 读取清单，通过 `host.host_abi` 检查 ABI；宿主负责
+`init/on_input/tick/get_view/get_ui/revision/ui_revision` 这些通用入口。
+`models.kind` 支持 `builtin`（内置军事模型包）、`hvm`（运行时 HVM 静态网格包）
+和 `none`。新增完全不同形态的 Rust 能力时，仍需要扩展 engine 并重新构建 `lbo`。
 
 ## 构建
 

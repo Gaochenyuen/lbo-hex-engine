@@ -3,6 +3,7 @@
 //! 游戏脚本唯一权威持有游戏状态；宿主只做三件事：
 //! 1. 把输入/命令送进脚本；2. 把脚本产出的视图送进引擎；3. 提供算子绑定。
 
+use crate::game::GameManifest;
 use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use std::path::{Path, PathBuf};
 
@@ -13,13 +14,16 @@ pub struct GameVm {
 }
 
 impl GameVm {
-    pub fn new(game_dir: &Path) -> LuaResult<Self> {
+    pub fn new(entry: &Path, root: &Path, manifest: &GameManifest) -> LuaResult<Self> {
         let lua = Lua::new();
         lua.sandbox(true)?;
-        install_require(&lua, game_dir)?;
-        install_host_api(&lua)?;
+        // 模块根 = 入口脚本所在目录；game/main.luau 的 require("rules.x")
+        // 仍然落在 game/rules/x.luau。不同游戏可以把入口放到别的目录。
+        let module_root = entry.parent().unwrap_or(root);
+        install_require(&lua, module_root)?;
+        install_host_api(&lua, root, manifest)?;
         crate::bind::register_ops(&lua)?;
-        let game = load_main(&lua, game_dir)?;
+        let game = load_main(&lua, entry)?;
         Ok(Self { lua, game })
     }
 
@@ -75,11 +79,12 @@ impl GameVm {
     }
 }
 
-fn load_main(lua: &Lua, game_dir: &Path) -> LuaResult<Table> {
-    let main = game_dir.join("main.luau");
-    let src = std::fs::read_to_string(&main)
-        .map_err(|e| mlua::Error::external(format!("读取 {} 失败: {e}", main.display())))?;
-    lua.load(&src).set_name("game/main.luau").call(())
+fn load_main(lua: &Lua, entry: &Path) -> LuaResult<Table> {
+    let src = std::fs::read_to_string(entry)
+        .map_err(|e| mlua::Error::external(format!("读取 {} 失败: {e}", entry.display())))?;
+    lua.load(&src)
+        .set_name(format!("@{}", entry.display()))
+        .call(())
 }
 
 /// Luau 空表无法区分数组/对象；写出的存档中已知数组字段空时规范为 []。
@@ -201,7 +206,7 @@ fn install_require(lua: &Lua, game_dir: &Path) -> LuaResult<()> {
 }
 
 /// 宿主基础 API：日志、数据目录、JSON 编解码、文件读取（内容加载用）。
-fn install_host_api(lua: &Lua) -> LuaResult<()> {
+fn install_host_api(lua: &Lua, root: &Path, manifest: &GameManifest) -> LuaResult<()> {
     let host = lua.create_table()?;
 
     let log = lua.create_function(|_, msg: String| {
@@ -210,13 +215,18 @@ fn install_host_api(lua: &Lua) -> LuaResult<()> {
     })?;
     host.set("log", log)?;
 
-    // 数据根目录（units/ maps/ assets/ 的父目录），由环境变量或可执行文件位置决定。
-    let root = std::env::var("LBO_DATA_ROOT").unwrap_or_else(|_| ".".into());
-    host.set("data_root", root.clone())?;
-    host.set("ai_choice", std::env::var("LBO_AI").unwrap_or_else(|_| "v2".into()))?;
-    host.set("start_op", std::env::var("LBO_START_OP").unwrap_or_else(|_| "menu".into()))?;
+    // 数据根目录（units/ maps/ assets/ 的父目录），由启动器解析后传入。
+    let root = root.to_path_buf();
+    host.set("data_root", root.to_string_lossy().to_string())?;
+    // 通用游戏清单：脚本可以完全不读 LBO_* 环境变量，只读 host.game。
+    host.set("game", lua.to_value(&manifest.to_lua_config())?)?;
+    host.set("config", lua.to_value(&manifest.to_lua_config())?)?;
+    host.set("host_abi", crate::game::HOST_ABI)?;
+    // 保留 LBO 的旧启动变量；新游戏应优先使用 host.game.start。
+    host.set("ai_choice", std::env::var("LBO_AI").unwrap_or_else(|_| manifest.start.ai.clone().unwrap_or_else(|| "v2".into())))?;
+    host.set("start_op", std::env::var("LBO_START_OP").unwrap_or_else(|_| manifest.start.op.clone().unwrap_or_else(|| "menu".into())))?;
     let _ = host.set("debug_ai", std::env::var("LBO_DEBUG_AI").is_ok());
-    host.set("start_seed", std::env::var("LBO_START_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(42))?;
+    host.set("start_seed", std::env::var("LBO_START_SEED").ok().and_then(|s| s.parse::<u64>().ok()).or(manifest.start.seed).unwrap_or(42))?;
 
     let root2 = root.clone();
     let root3 = root.clone();

@@ -7,6 +7,7 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 
 ```
 ┌──────────────── spearhead-regiments（内容仓库） ────────────────┐
+│ game.json      入口/资源/窗口/启动/模型包/ABI                   │
 │ game/**.luau   规则/内容/UI/AI                                  │
 │ assets/ maps/ units/  美术与内容数据                            │
 │ lbo            原生启动器（内容定位/后端选择/快捷方式）         │
@@ -83,6 +84,8 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 
 - `main.rs`：`run` / `headless` / `shot` / `shortcut` 模式，原生启动器，数据根解析，
   Linux 后端选择与 Wayland→X11 回退。
+- `game.rs`：`game.json` 清单、host ABI、内容根/入口/模型包路径。
+- `model_pack.rs`：运行时 HVM 模型包加载（`models.kind=hvm`）。
 - `lua.rs`：Luau VM、模块加载、宿主 API（日志、数据文件、JSON）。
 - `bind.rs`：`ops.*` 批量算子绑定。
 - `window.rs`：Bevy ↔ Luau 帧循环、输入/UI 动作、视图/UI revision 缓存。
@@ -104,7 +107,8 @@ cd tests/oracle && cargo run --release
 - Linux Wayland 会话启用 `wayland` 特性，X11 会话构建 X11 后端；
 - Windows/macOS 使用原生后端；
 - 输出 `target/<profile>/lbo`，可 `--out` 复制到任意路径；
-- 不启动游戏、不读写存档。启动、内容定位和快捷方式由 `lbo` 自身负责。
+- 一个 `lbo` 通过不同内容根的 `game.json` 服务多个游戏；
+- 不启动游戏、不读写存档。启动、清单读取、内容定位和快捷方式由 `lbo` 自身负责。
 
 直接 `cargo build` 仍可用于开发，但不会自动加入 Wayland 支持；跨平台交付请用
 `python3 build.py`。

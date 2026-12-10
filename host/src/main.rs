@@ -12,7 +12,9 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bind;
+mod game;
 mod lua;
+mod model_pack;
 mod window;
 
 use std::io::{BufRead, Write};
@@ -34,20 +36,36 @@ fn main() {
     let mode = detect_mode(&args);
     let root = resolve_data_root(&args);
     std::env::set_var("LBO_DATA_ROOT", &root);
+    let manifest = match game::GameManifest::load(&root) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            eprintln!("加载 game.json 失败：{err}");
+            std::process::exit(2);
+        }
+    };
 
     if mode == "shortcut" {
-        shortcut(&root, &args);
+        shortcut(&root, &manifest, &args);
         return;
     }
 
-    // 默认从数据根下取 game/ 与 assets/；快捷方式从任意工作目录启动也能找到。
-    let game_dir = arg_value(&args, "--game")
-        .map(|p| absolutize(PathBuf::from(p)))
-        .unwrap_or_else(|| root.join("game"));
+    // 清单给出相对内容根的入口/资源；命令行仍可覆盖，便于测试和工具。
+    let entry = if let Some(p) = arg_value(&args, "--entry") {
+        absolutize(PathBuf::from(p))
+    } else if let Some(dir) = arg_value(&args, "--game") {
+        let path = absolutize(PathBuf::from(dir));
+        if path.is_dir() {
+            path.join("main.luau")
+        } else {
+            path
+        }
+    } else {
+        manifest.entry_path(&root)
+    };
     let assets = arg_value(&args, "--assets")
         .map(|p| absolutize(PathBuf::from(p)))
-        .unwrap_or_else(|| root.join("assets"));
-    ensure_content(&root, &game_dir, &assets);
+        .unwrap_or_else(|| manifest.assets_path(&root));
+    ensure_content(&root, &entry, &assets);
 
     if std::env::var_os("LBO_RELAUNCHED").is_none() {
         apply_backend_arg(&args);
@@ -56,9 +74,9 @@ fn main() {
     maybe_relaunch_for_backend(mode, &args);
     init_logging(mode == "run");
     match mode {
-        "headless" => headless(&game_dir),
-        "shot" => shot(&game_dir, &assets, &args),
-        "run" => window::run(&game_dir, &assets),
+        "headless" => headless(&entry, &root, &manifest),
+        "shot" => shot(&entry, &assets, &root, &manifest, &args),
+        "run" => window::run(&entry, &assets, &root, &manifest),
         other => {
             eprintln!("未知模式 {other}；用 --help 查看用法。");
             std::process::exit(2);
@@ -102,6 +120,14 @@ fn resolve_data_root(args: &[String]) -> PathBuf {
             }
         }
     }
+    if let Some(p) = arg_value(args, "--entry") {
+        let path = absolutize(PathBuf::from(p));
+        for dir in path.ancestors().skip(1).take(4) {
+            if is_content_root(dir) {
+                return dir.to_path_buf();
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         // ancestors 的第一个是文件本身；skip(1) 从可执行文件所在目录开始。
         for dir in exe.ancestors().skip(1).take(8) {
@@ -122,7 +148,8 @@ fn resolve_data_root(args: &[String]) -> PathBuf {
 }
 
 fn is_content_root(path: &Path) -> bool {
-    path.join("game").is_dir() && path.join("assets").is_dir()
+    path.join("game.json").is_file()
+        || (path.join("game").is_dir() && path.join("assets").is_dir())
 }
 
 fn absolutize(path: PathBuf) -> PathBuf {
@@ -135,14 +162,14 @@ fn absolutize(path: PathBuf) -> PathBuf {
     }
 }
 
-fn ensure_content(root: &Path, game_dir: &Path, assets: &Path) {
-    if !game_dir.is_dir() {
+fn ensure_content(root: &Path, entry: &Path, assets: &Path) {
+    if !entry.is_file() {
         eprintln!(
-            "找不到游戏脚本目录：{}\n\
+            "找不到游戏入口脚本：{}\n\
              数据根：{}\n\
-             用法：lbo [run] [--data DIR] [--game DIR] [--assets DIR]\n\
-             若刚下载：请把 lbo 放到内容仓库根目录，或设置 LBO_DATA_ROOT。",
-            game_dir.display(),
+             用法：lbo [run] [--data DIR] [--entry FILE] [--assets DIR]\n\
+             若刚下载：请把 lbo 放到含 game.json 的内容仓库根目录，或设置 LBO_DATA_ROOT。",
+            entry.display(),
             root.display()
         );
         std::process::exit(2);
@@ -255,28 +282,31 @@ fn maybe_relaunch_for_backend(_mode: &str, _args: &[String]) {}
 
 fn print_help() {
     println!(
-        "lbo {version} — Spearhead Regiments 原生启动器\n\
+        "lbo {version} — LBO 原生启动器\n\
          \n\
          用法：\n\
            lbo                         启动游戏（窗口模式）\n\
            lbo run [--data DIR]        显式进入窗口模式\n\
-           lbo headless [--game DIR]   无头 JSON 行协议（测试）\n\
+           lbo headless [--data DIR]   无头 JSON 行协议（测试）\n\
            lbo shot [--out FILE]       离屏截图\n\
            lbo shortcut [--out DIR]    生成指向本程序的系统快捷方式\n\
          \n\
-         内容根：--data > LBO_DATA_ROOT > 程序所在/当前目录附近的 game+assets\n\
+         内容根：--data > LBO_DATA_ROOT > 程序所在/当前目录附近的 game.json\n\
+         入口：game.json 的 entry；可用 --entry FILE 覆盖\n\
          窗口后端：--backend auto|x11|wayland|native（也可设 WINIT_UNIX_BACKEND）\n\
          开局参数：--start OP --seed N --ai v2|legacy\n\
          例如：\n\
            lbo --data /games/spearhead-regiments\n\
-           lbo shortcut --out ~/Desktop\n",
+           lbo shortcut --out ~/Desktop\n\
+           lbo --data /games/another-game\n",
         version = env!("CARGO_PKG_VERSION")
     );
 }
 
 /// 生成系统原生快捷方式，内部保存 lbo 的绝对路径，可移动到任意目录。
-fn shortcut(root: &Path, args: &[String]) {
-    let raw_name = arg_value(args, "--name").unwrap_or_else(|| "Spearhead Regiments".into());
+fn shortcut(root: &Path, manifest: &game::GameManifest, args: &[String]) {
+    let raw_name = arg_value(args, "--name")
+        .unwrap_or_else(|| manifest.shortcut_display_name().to_string());
     let name = sanitize_name(&raw_name);
     let out = arg_value(args, "--out");
     let Ok(exe) = std::env::current_exe() else {
@@ -344,7 +374,7 @@ fn sanitize_name(name: &str) -> String {
     }
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        "Spearhead Regiments".into()
+        "Game".into()
     } else {
         trimmed.to_string()
     }
@@ -392,8 +422,8 @@ fn linux_shortcut(root: &Path, exe: &Path, name: &str, out: Option<&str>) -> Res
          Type=Application\n\
          Version=1.0\n\
          Name={name}\n\
-         Name[zh_CN]=矛头部队\n\
-         Comment=Spearhead Regiments LBO\n\
+         Name[zh_CN]={name}\n\
+         Comment=LBO game: {name}\n\
          Exec={exe}\n\
          Path={root}\n\
          Icon=applications-games\n\
@@ -444,11 +474,12 @@ fn windows_shortcut(
          $s = $ws.CreateShortcut({path})\n\
          $s.TargetPath = {exe}\n\
          $s.WorkingDirectory = {root}\n\
-         $s.Description = 'Spearhead Regiments LBO'\n\
+         $s.Description = {description}\n\
          $s.Save()\n",
         path = ps_quote(&path.display().to_string()),
         exe = ps_quote(&exe.display().to_string()),
-        root = ps_quote(&root.display().to_string())
+        root = ps_quote(&root.display().to_string()),
+        description = ps_quote(&format!("LBO: {name}"))
     );
     let tmp = std::env::temp_dir().join(format!("lbo-shortcut-{}.ps1", std::process::id()));
     // Windows PowerShell 5 对无 BOM 的 UTF-8 非 ASCII 路径可能按 ANSI 读取。
@@ -536,7 +567,7 @@ fn macos_shortcut(
          <dict>\n\
            <key>CFBundleName</key><string>{name}</string>\n\
            <key>CFBundleDisplayName</key><string>{name}</string>\n\
-           <key>CFBundleIdentifier</key><string>org.spearhead.regiments.lbo</string>\n\
+           <key>CFBundleIdentifier</key><string>org.hexfield.lbo</string>\n\
            <key>CFBundleVersion</key><string>1</string>\n\
            <key>CFBundleShortVersionString</key><string>1.0</string>\n\
            <key>CFBundlePackageType</key><string>APPL</string>\n\
@@ -593,16 +624,31 @@ fn init_logging(redirect_stderr: bool) {
 }
 
 /// 离屏截图：构造局面 → WorldView → 引擎无头渲染 PNG。
-fn shot(game_dir: &PathBuf, assets: &Path, args: &[String]) {
-    let vm = lua::GameVm::new(game_dir).unwrap_or_else(|e| {
+fn shot(entry: &Path, assets: &Path, root: &Path, manifest: &game::GameManifest, args: &[String]) {
+    let vm = lua::GameVm::new(entry, root, manifest).unwrap_or_else(|e| {
         eprintln!("加载游戏失败: {e}");
         std::process::exit(1);
     });
-    let op = arg_value(args, "--op").unwrap_or_else(|| "new_seeded".into());
-    let seed: u64 = arg_value(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(42);
-    let viewer = arg_value(args, "--viewer").unwrap_or_else(|| "Player".into());
+    let shot_cfg = manifest.screenshot.clone().unwrap_or_default();
+    let module = match arg_value(args, "--module").or(shot_cfg.module) {
+        Some(module) => module,
+        None => {
+            eprintln!("game.json 未配置 screenshot.module；请加 --module 或在清单中配置");
+            std::process::exit(2);
+        }
+    };
+    let op = arg_value(args, "--op")
+        .or(shot_cfg.op)
+        .unwrap_or_else(|| "menu".into());
+    let seed: u64 = arg_value(args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .or(shot_cfg.seed)
+        .unwrap_or(42);
+    let viewer = arg_value(args, "--viewer")
+        .or(shot_cfg.viewer)
+        .unwrap_or_else(|| "Player".into());
     let out = arg_value(args, "--out").unwrap_or_else(|| "/tmp/lbo_shot.png".into());
-    let req = serde_json::json!({"module": "shot_view", "op": op, "seed": seed, "viewer": viewer});
+    let req = serde_json::json!({"module": module, "op": op, "seed": seed, "viewer": viewer});
     let v = vm.command("eval", &req);
     if let Some(err) = v.get("err") {
         eprintln!("视图生成失败: {err}");
@@ -613,9 +659,17 @@ fn shot(game_dir: &PathBuf, assets: &Path, args: &[String]) {
             eprintln!("WorldView 转换失败: {e}");
             std::process::exit(1);
         });
-    let cfg = hexfield_render::config::EngineConfig { width: 1600, height: 900, ..Default::default() };
-    let (app, tick) = hexfield_render::headless::scene(
+    let cfg = hexfield_render::config::EngineConfig {
+        width: shot_cfg.width.unwrap_or(1600),
+        height: shot_cfg.height.unwrap_or(900),
+        ..Default::default()
+    };
+    let (mut app, tick) = hexfield_render::headless::scene(
         view, cfg, PathBuf::from(&out), Some(assets.to_path_buf()));
+    // 无头截图也使用清单中的运行时模型包。
+    app.insert_resource(manifest.clone())
+        .insert_resource(game::ContentRoot(root.to_path_buf()))
+        .add_plugins(model_pack::RuntimeModelsPlugin);
     hexfield_render::headless::run(app, tick);
     println!("截图: {out}");
 }
@@ -628,8 +682,8 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
 /// 请求  {"id":1,"op":"command","name":"deploy_unit","args":{...}}
 ///       {"id":2,"op":"snapshot"}
 /// 响应  {"id":1,"ok":true,"result":...} / {"id":1,"ok":false,"err":"..."}
-fn headless(game_dir: &PathBuf) {
-    let vm = match lua::GameVm::new(game_dir) {
+fn headless(entry: &Path, root: &Path, manifest: &game::GameManifest) {
+    let vm = match lua::GameVm::new(entry, root, manifest) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("加载游戏失败: {e}");

@@ -182,7 +182,7 @@ pub fn sync_markers(
             (Without<MarkerHpBar>, Without<MarkerPipRow>),
         >,
         Query<(&MarkerHpBar, &mut Node), (Without<UnitMarker>, Without<MarkerPipRow>)>,
-        Query<(Entity, &mut MarkerPipRow), (Without<UnitMarker>, Without<MarkerHpBar>)>,
+        Query<(Entity, &mut MarkerPipRow, &ChildOf), (Without<UnitMarker>, Without<MarkerHpBar>)>,
     )>,
     external: Option<Res<ExternalMarkers>>,
     visuals: Query<(&MarkerAnchor, &Transform)>,
@@ -225,6 +225,9 @@ pub fn sync_markers(
     let roster_key = (view.revision, view.scene_revision);
     let roster_changed = rebuild_all || state.roster_key != roster_key;
     let mut spawned_any = false;
+    // 本帧已排队删除的兵牌父实体。其子节点（血条/压制圆点）也会随父实体
+    // 被递归删除，后面对子节点再发删除命令会触发 Bevy 的 entity 不存在 panic。
+    let mut removed_markers: HashSet<Entity> = HashSet::new();
 
     if roster_changed {
         state.roster_key = roster_key;
@@ -235,6 +238,7 @@ pub fn sync_markers(
             .collect();
         if rebuild_all {
             for (_, (e, _, _)) in existing.drain() {
+                removed_markers.insert(e);
                 commands.entity(e).despawn();
             }
         }
@@ -249,6 +253,7 @@ pub fn sync_markers(
                 if model == u.model && faction == u.faction {
                     continue;
                 }
+                removed_markers.insert(entity);
                 commands.entity(entity).despawn();
             }
             spawned_any = true;
@@ -367,6 +372,7 @@ pub fn sync_markers(
 
         // 视图里消失的单位直接移除兵牌（播放延迟由游戏侧连续视图表达）。
         for (_, (e, _, _)) in existing.drain() {
+            removed_markers.insert(e);
             commands.entity(e).despawn();
         }
         state.needs_stat_refresh = true;
@@ -457,7 +463,11 @@ pub fn sync_markers(
             .chain(view.air_units.values())
             .map(|u| ((u.side, u.label.as_str()), u.display_suppression))
             .collect();
-        for (entity, mut row) in &mut marker_queries.p3() {
+        for (entity, mut row, parent) in &mut marker_queries.p3() {
+            // 父兵牌已在本帧排队删除：子圆点会随父实体一起消失，不要再单独删一次。
+            if removed_markers.contains(&parent.parent()) {
+                continue;
+            }
             let count = suppression
                 .get(&(row.as_ref().side, row.as_ref().label.as_str()))
                 .copied()
@@ -568,4 +578,73 @@ fn set_node_top(node: &mut Mut<Node>, px: f32) {
 /// 供测试/宿主使用的调色板辅助。
 pub fn marker_color(sides: &[SideStyle], side: u8) -> Color {
     crate::badges::side_color(sides, side)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 列表变化时，兵牌父实体与其压制圆点子实体在同一条命令缓冲里被排队删除。
+    /// 子实体不能再次 `despawn_related`，否则 Bevy 会在应用命令时报
+    /// “entity does not exist”并中止对局。
+    #[test]
+    fn removing_marker_with_pips_does_not_double_despawn() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(EngineConfig::default())
+            .insert_resource(crate::config::HeadlessRender {
+                width: 1600,
+                height: 900,
+                frames: 1,
+                output: std::path::PathBuf::new(),
+            })
+            .insert_resource(ExternalMarkers::default())
+            .insert_resource(ViewFrame {
+                view: serde_json::from_value(serde_json::json!({
+                    "revision": 2,
+                    "scene_revision": 1,
+                    "map": { "cols": 1, "rows": 1 },
+                    "units": {}
+                }))
+                .unwrap(),
+            })
+            .add_systems(Update, sync_markers);
+
+        let root = app.world_mut().spawn((MarkersRoot, Node::default())).id();
+        let chip = app
+            .world_mut()
+            .spawn((
+                UnitMarker {
+                    side: 0,
+                    label: "A".into(),
+                    model: "Tank".into(),
+                    faction: 0,
+                    air: false,
+                    foot: false,
+                },
+                Node::default(),
+                Visibility::Hidden,
+                ChildOf(root),
+            ))
+            .id();
+        app.world_mut().spawn((
+            MarkerPipRow {
+                side: 0,
+                label: "A".into(),
+                width: 54.0,
+                height: 8.0,
+                dot: 5.0,
+                count: 3,
+            },
+            Node::default(),
+            ChildOf(chip),
+        ));
+
+        app.update();
+
+        let mut query = app.world_mut().query::<&MarkerPipRow>();
+        assert_eq!(query.iter(app.world()).count(), 0, "旧兵牌圆点应随父实体一起删除");
+        let mut query = app.world_mut().query::<&UnitMarker>();
+        assert_eq!(query.iter(app.world()).count(), 0, "消失单位的兵牌应被删除");
+    }
 }

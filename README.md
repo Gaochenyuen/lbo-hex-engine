@@ -180,9 +180,7 @@ starter 文件名：
 - macOS：`starter.app`（原生应用包）
 
 starter 会读取所在目录的 `game.json`，使用生成时记录的 lbo 绝对路径启动
-游戏，并把自身的参数透传给 lbo。Linux/Windows 把路径写在二进制内；macOS
-写入 `starter.app/Contents/Resources/lbo.path`，不修改 Mach-O，因此不会破坏
-可执行文件已有的代码签名。starter 是原生程序，不会打开额外终端/控制台。
+游戏，并把自身的参数透传给 lbo。starter 是原生程序，不会打开额外终端/控制台。
 
 lbo 移动位置后，需要重新生成 starter。
 

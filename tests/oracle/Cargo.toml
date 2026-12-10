@@ -1,0 +1,20 @@
+[package]
+name = "hexfield-oracle"
+version = "0.1.0"
+edition = "2021"
+description = "Differential oracle: hexfield-ops vs the old reference game kernels (read-only oracle repo)."
+publish = false
+
+# 独立 crate：不属于 LBO workspace（workspace 已 exclude 本目录）。
+[workspace]
+
+[dependencies]
+hexfield-ops = { path = "../../hexfield/ops" }
+spearhead_content = { path = "/home/qiruigao/spearhead-regiments-codex/content" }
+spearhead_regiments = { path = "/home/qiruigao/spearhead-regiments-codex/rules", default-features = false }
+rand = { version = "0.8", features = ["serde1"] }
+rand_chacha = { version = "0.3", features = ["serde1"] }
+serde_json = "1"
+
+[profile.release]
+debug = false

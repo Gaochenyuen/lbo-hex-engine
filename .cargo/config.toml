@@ -1,0 +1,3 @@
+[build]
+# 本地构建目录（相对本文件所在仓库根）。
+target-dir = "target"

@@ -1,0 +1,30 @@
+[package]
+name = "hexfield-render"
+version = "0.1.0"
+edition = "2021"
+description = "Generic Bevy 3D hex-world presentation engine: terrain, models, fog, markers, effects, declarative UI. Game-agnostic."
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["military-models"]
+# 内置程序化军事模型包（坦克/步战车/步兵/建筑…）。其他游戏可关闭并注册自己的模型。
+military-models = []
+# 原生 Wayland 支持（按需开启，由 build.py 依据会话选择）。winit 用 wayland-dlopen：
+# 构建期不依赖 wayland-client 开发包，运行期按会话自动选择 Wayland / X11。
+# 不放在 default 中：Windows/macOS 没有 winit 可选依赖，默认开启会破坏跨平台构建。
+wayland = ["bevy/wayland", "dep:winit"]
+
+[dependencies]
+bevy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+blake3 = "1"
+bytemuck = "1"
+tempfile = "3"
+hexfield-ops = { workspace = true }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))'.dependencies]
+winit = { version = "0.30.13", optional = true, default-features = false, features = ["wayland-dlopen"] }

@@ -1,0 +1,42 @@
+[workspace]
+members = ["hexfield/ops", "hexfield/render", "host"]
+default-members = ["host"]
+exclude = ["tests/oracle"]
+resolver = "2"
+
+[workspace.dependencies]
+bevy = { version = "0.16.1", default-features = false, features = [
+    "bevy_asset",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_image",
+    "bevy_log",
+    "bevy_render",
+    "bevy_state",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_window",
+    "default_font",
+    "multi_threaded",
+    "png",
+    "bevy_pbr",
+    "bevy_gizmos",
+    "tonemapping_luts",
+    "bevy_winit",
+    "x11",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mlua = { version = "0.12", features = ["luau", "vendored", "serialize", "send"] }
+hexfield-ops = { path = "hexfield/ops" }
+hexfield-render = { path = "hexfield/render", default-features = false }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

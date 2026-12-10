@@ -1,0 +1,14 @@
+[package]
+name = "hexfield-ops"
+version = "0.1.0"
+edition = "2021"
+description = "Generic high-performance operators for hex-grid turn-based strategy games (geometry, batch pathfinding, LOS, vision, search)."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+rand = { version = "0.8", features = ["serde1"] }
+rand_chacha = { version = "0.3", features = ["serde1"] }

@@ -1,0 +1,27 @@
+[package]
+name = "lbo-host"
+version = "0.1.0"
+edition = "2021"
+description = "Spearhead Regiments LBO host: embeds Luau game scripts, wires hexfield-render engine and hexfield-ops operators."
+
+[features]
+# 宿主按游戏需要组合引擎能力；build.py 会在 Linux Wayland 会话下追加 wayland。
+default = ["military-models"]
+military-models = ["hexfield-render/military-models"]
+wayland = ["hexfield-render/wayland"]
+
+[[bin]]
+name = "lbo"
+path = "src/main.rs"
+
+[dependencies]
+hexfield-ops = { workspace = true }
+hexfield-render = { workspace = true, default-features = false }
+mlua = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bevy = { workspace = true }
+rand = { version = "0.8", features = ["serde1"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -448,14 +448,16 @@ pub fn sync_markers(
         .map(|m| ((m.side, m.label.as_str()), m))
         .collect();
 
-    if refresh_stats {
-        for (bar, mut node) in &mut marker_queries.p2() {
-            if let Some(anchor) = positions.get(&(bar.side, bar.label.as_str())) {
-                let ratio = (anchor.hp as f32 / anchor.max_hp.max(1) as f32).clamp(0.0, 1.0);
-                set_node_width(&mut node, mark_w * ratio);
-            }
+    // 血条只依赖锚点的 HP，必须随锚点刷新；不能绑在 `refresh_stats` 上，
+    // 否则单位受创但名单未变时会一直显示旧血量，直到下一次点击/视图版本变化。
+    for (bar, mut node) in &mut marker_queries.p2() {
+        if let Some(anchor) = positions.get(&(bar.side, bar.label.as_str())) {
+            let ratio = (anchor.hp as f32 / anchor.max_hp.max(1) as f32).clamp(0.0, 1.0);
+            set_node_width(&mut node, mark_w * ratio);
         }
+    }
 
+    if refresh_stats {
         // 压制圆点：仅在数量真正变化时重建子节点，静态/未变化零开销。
         let suppression: HashMap<(u8, &str), i32> = view
             .units
@@ -646,5 +648,74 @@ mod tests {
         assert_eq!(query.iter(app.world()).count(), 0, "旧兵牌圆点应随父实体一起删除");
         let mut query = app.world_mut().query::<&UnitMarker>();
         assert_eq!(query.iter(app.world()).count(), 0, "消失单位的兵牌应被删除");
+    }
+
+    /// 攻击只改 HP、不改变单位名单时，血条也必须随后续锚点刷新；
+    /// 不能把血条更新绑在 `roster_changed` 上，否则要等下一次点击/视图版本变化。
+    #[test]
+    fn hp_bar_refreshes_without_roster_change() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(EngineConfig::default())
+            .insert_resource(crate::config::HeadlessRender {
+                width: 1600,
+                height: 900,
+                frames: 1,
+                output: std::path::PathBuf::new(),
+            })
+            .insert_resource(ExternalMarkers(vec![crate::presentation::ScreenMarker {
+                side: 0,
+                label: "A".into(),
+                screen: [100.0, 100.0],
+                hp: 4,
+                max_hp: 4,
+            }]))
+            .insert_resource(ViewFrame {
+                view: serde_json::from_value(serde_json::json!({
+                    "revision": 1,
+                    "scene_revision": 1,
+                    "map": { "cols": 1, "rows": 1 },
+                    "units": {
+                        "0,0": {
+                            "model": "Tank", "side": 0, "pos": "0,0", "label": "A",
+                            "hp": 4, "max_hp": 4
+                        }
+                    }
+                }))
+                .unwrap(),
+            })
+            .add_systems(Update, sync_markers);
+
+        let root = app.world_mut().spawn((MarkersRoot, Node::default())).id();
+        app.world_mut().spawn((
+            UnitMarker {
+                side: 0,
+                label: "A".into(),
+                model: "Tank".into(),
+                faction: 0,
+                air: false,
+                foot: false,
+            },
+            Node::default(),
+            Visibility::Hidden,
+            ChildOf(root),
+        ));
+        app.update();
+        let full_width = {
+            let mut query = app.world_mut().query::<(&MarkerHpBar, &Node)>();
+            let (_, node) = query.single(app.world()).unwrap();
+            node.width
+        };
+        assert_eq!(full_width, Val::Px(MARK_W));
+        // 第二帧清掉首帧生成时遗留的 `needs_stat_refresh`，进入稳定状态。
+        app.update();
+
+        // 只改锚点 HP，单位仍在、视图版本不变。
+        app.world_mut().resource_mut::<ExternalMarkers>().0[0].hp = 1;
+        app.update();
+
+        let mut query = app.world_mut().query::<(&MarkerHpBar, &Node)>();
+        let (_, node) = query.single(app.world()).unwrap();
+        assert_eq!(node.width, Val::Px(MARK_W * 0.25), "血条应立即缩短到 1/4");
     }
 }

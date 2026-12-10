@@ -183,6 +183,10 @@ pub fn sync_markers(
         >,
         Query<(&MarkerHpBar, &mut Node), (Without<UnitMarker>, Without<MarkerPipRow>)>,
         Query<(Entity, &mut MarkerPipRow, &ChildOf), (Without<UnitMarker>, Without<MarkerHpBar>)>,
+        Query<
+            (&MarkerButton, &mut Node, &mut BackgroundColor, &mut BorderColor),
+            (Without<UnitMarker>, Without<MarkerHpBar>, Without<MarkerPipRow>),
+        >,
     )>,
     external: Option<Res<ExternalMarkers>>,
     visuals: Query<(&MarkerAnchor, &Transform)>,
@@ -448,6 +452,37 @@ pub fn sync_markers(
         .map(|m| ((m.side, m.label.as_str()), m))
         .collect();
 
+    let guide: HashSet<(u8, &str)> = view
+        .interaction
+        .guide_markers
+        .iter()
+        .map(|m| (m.side, m.label.as_str()))
+        .collect();
+    for (button, mut node, mut bg, mut border) in &mut marker_queries.p4() {
+        let on = guide.contains(&(button.side, button.label.as_str()));
+        let border_width = Val::Px(if on { 3.0 } else { 1.0 });
+        if node.border.left != border_width {
+            node.border = UiRect::all(border_width);
+        }
+        let desired_bg = if on {
+            Color::srgba(0.16, 0.13, 0.06, 0.96)
+        } else {
+            Color::srgba(0.04, 0.055, 0.05, 0.88)
+        };
+        if bg.0 != desired_bg {
+            bg.0 = desired_bg;
+        }
+        let side_color = crate::badges::side_color(&view.sides, button.side);
+        let desired_border = if on {
+            Color::srgb_u8(255, 205, 90)
+        } else {
+            side_color.with_alpha(0.72)
+        };
+        if border.0 != desired_border {
+            border.0 = desired_border;
+        }
+    }
+
     // 血条只依赖锚点的 HP，必须随锚点刷新；不能绑在 `refresh_stats` 上，
     // 否则单位受创但名单未变时会一直显示旧血量，直到下一次点击/视图版本变化。
     for (bar, mut node) in &mut marker_queries.p2() {
@@ -680,6 +715,9 @@ mod tests {
                             "model": "Tank", "side": 0, "pos": "0,0", "label": "A",
                             "hp": 4, "max_hp": 4
                         }
+                    },
+                    "interaction": {
+                        "guide_markers": [{ "side": 0, "label": "A" }]
                     }
                 }))
                 .unwrap(),
@@ -707,8 +745,12 @@ mod tests {
             node.width
         };
         assert_eq!(full_width, Val::Px(MARK_W));
-        // 第二帧清掉首帧生成时遗留的 `needs_stat_refresh`，进入稳定状态。
+        // 第二帧清掉首帧生成时遗留的 `needs_stat_refresh`，进入稳定状态；
+        // 新生成的兵牌按钮也在这时才能被引导高亮查询到。
         app.update();
+        let mut query = app.world_mut().query::<(&MarkerButton, &BorderColor)>();
+        let (_, border) = query.single(app.world()).unwrap();
+        assert_eq!(border.0, Color::srgb_u8(255, 205, 90), "教程引导应高亮兵牌边框");
 
         // 只改锚点 HP，单位仍在、视图版本不变。
         app.world_mut().resource_mut::<ExternalMarkers>().0[0].hp = 1;

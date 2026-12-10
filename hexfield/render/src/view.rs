@@ -419,6 +419,13 @@ pub struct SelectedView {
     pub pos: Hex,
 }
 
+/// 需要在屏幕上高亮兵牌的单位引用（通用引导，如教程“点击兵牌”）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GuideMarkerView {
+    pub side: u8,
+    pub label: String,
+}
+
 /// 交互/选择视图（游戏 → 引擎的高亮与相机指令）。
 ///
 /// 字段与旧版 `BattleInteraction` 的视觉子集一一对应；所有集合都由
@@ -503,6 +510,9 @@ pub struct InteractionView {
     /// 通用引导/目标高亮格（教程指引、任务标点等；醒目金框提示）。
     #[serde(deserialize_with = "crate::view::lenient_set", default)]
     pub guide_cells: BTreeSet<Hex>,
+    /// 需要高亮兵牌的单位（教程“点击兵牌选中”等；不铺格高亮）。
+    #[serde(deserialize_with = "crate::view::lenient_vec", default)]
+    pub guide_markers: Vec<GuideMarkerView>,
     /// 相机目标（世界坐标由引擎换算）。
     #[serde(default)]
     pub camera_focus: Option<Hex>,

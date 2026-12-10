@@ -38,11 +38,9 @@ python3 build.py --json          # 机器可读结果
 python3 build.py --dry-run       # 只打印构建命令
 ```
 
-`build.py` 会识别 OS、架构、Linux Wayland/X11 会话和本机工具链。Linux 上：
-
-- X11 会话构建 X11 后端；
-- Wayland 会话额外启用 `wayland` 特性，并保留 X11 回退；
-- 没有显示环境时默认构建 X11 后端。
+`build.py` 会识别 OS、架构、Linux Wayland/X11 会话和本机工具链。Linux 上默认
+同时编译 Wayland 与 X11 后端，同一个 `lbo` 可直接复制到两种桌面会话的机器上；
+需要更小的纯 X11 版本时可显式 `--backend x11`。
 
 Windows/macOS 使用系统原生窗口后端。日常构建请用 `build.py`，不要依赖直接
 `cargo build` 的平台特性差异。

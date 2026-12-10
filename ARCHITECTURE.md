@@ -173,8 +173,9 @@ PNG 等图片通过 `kind = "image"` + `image = "相对 assets 的路径"` 在�
 - 本机 C 链接器、MSVC/GNU 工具链；
 - 可选 `--target` 交叉编译。
 
-Linux Wayland 会话启用 `wayland` 特性；X11 会话构建 X11 后端。Windows/macOS
-使用系统原生窗口后端。`build.py` 是唯一推荐编译入口。
+Linux 默认同时编译 `wayland` 特性与 X11 后端，便于二进制跨桌面会话复制；
+`--backend x11` 可裁掉 Wayland 支持。Windows/macOS 使用系统原生窗口后端。
+`build.py` 是唯一推荐编译入口。
 
 ## 10. 确定性与测试
 

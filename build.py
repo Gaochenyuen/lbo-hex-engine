@@ -5,7 +5,7 @@
 选出合适的 cargo 特性与构建方式，最终产出 `lbo`（Windows 为 `lbo.exe`）。
 
 用法：
-  python3 build.py                     # release 构建（按当前会话自动选择 Wayland 支持）
+  python3 build.py                     # release 构建（Linux 默认同时含 Wayland + X11）
   python3 build.py --debug             # dev 构建（开发调试）
   python3 build.py --backend x11       # 不编译 Wayland 支持，只留 X11
   python3 build.py --backend both      # Linux 同时编译 Wayland + X11
@@ -143,12 +143,13 @@ def choose_backend(requested: str, target_os: str, session: str) -> str:
     """返回实际采用的图形后端：wayland / x11 / native。
 
     Linux 上 X11 支持始终随 bevy 的 x11 特性编译；wayland 是可选特性。
-    因此 backend=both 与 backend=wayland 在 Linux 上构建结果相同（都含两者），
-    区别只在于“是否显式编译 Wayland”。
+    因此 backend=both 与 backend=wayland 在 Linux 上构建结果相同（都含两者）。
+    默认 auto 也编译两者，保证同一个二进制可复制到 X11/Wayland 机器上运行；
+    --backend x11 可构建更小的纯 X11 版本（不推荐跨机分发）。
     """
     if target_os == "Linux":
         if requested == "auto":
-            return "wayland" if session == "wayland" else "x11"
+            return "wayland"
         if requested in ("wayland", "both"):
             return "wayland"
         if requested == "x11":
@@ -244,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         "--backend",
         choices=("auto", "x11", "wayland", "both", "native"),
         default="auto",
-        help="Linux 窗口后端特性选择（默认按当前会话自动）",
+        help="Linux 窗口后端特性选择（默认同时编译 Wayland + X11）",
     )
     parser.add_argument("--out", help="构建成功后把 lbo 复制到该路径（文件或目录）")
     parser.add_argument("--json", action="store_true", help="stdout 输出 JSON 构建结果")

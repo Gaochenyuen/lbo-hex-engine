@@ -51,6 +51,7 @@ fn caps_of(u: &Unit) -> MoverCaps {
         vehicle: u.kind.is_vehicle(),
         foot: u.kind.is_foot(),
         side: side_of(u.team),
+        stack_layers: false,
     }
 }
 

@@ -187,7 +187,7 @@ mod tests {
             grid.add_road(c, 4);
         }
         let occ = Occupancy::default();
-        let caps = MoverCaps { air: false, vehicle: true, foot: false, side: 0 };
+        let caps = MoverCaps { air: false, vehicle: true, foot: false, side: 0, stack_layers: false };
         let reqs = vec![
             ReachableRequest { from: hex::axial_from_offset(0, 4), budget: 3, caps: Some(caps) },
             ReachableRequest { from: hex::axial_from_offset(2, 3), budget: 2, caps: None },

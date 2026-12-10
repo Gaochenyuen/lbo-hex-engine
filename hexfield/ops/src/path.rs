@@ -1,7 +1,8 @@
 //! 移动通行判定、可达范围（Dijkstra/半点预算）与路径规划。
 //!
-//! 与旧参考实现逐字一致。占用以「格 → 阵营 id (u8)」的通用映射传入；
-//! 移动者能力以 `MoverCaps` 描述（仅携带算法实际读取的标志）。
+//! 基础算法与旧参考实现一致。占用以「格 → 阵营 id (u8)」的通用映射传入；
+//! 移动者能力以 `MoverCaps` 描述（仅携带算法实际读取的标志）。地面层与
+//! 空中层默认沿用旧规则；`stack_layers` 可开启两层自由同格（游戏按需启用）。
 
 use crate::grid::{Grid, TerrainFlags};
 use crate::hex::Hex;
@@ -9,10 +10,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// 移动者能力描述：仅携带通行/成本算法实际读取的标志。
 /// - `air`：空中层——地形不限、不受海拔落差限制、每格固定 2 半点；
-///   不能进入已有空中单位的格，不能飞入**敌方**地面单位所在格。
+///   只受同层空中占用限制，地面单位（无论阵营）不阻挡空中移动。
 /// - `vehicle`：车辆类——道路 0.5 成本。
 /// - `foot`：步兵类——可进入楼房。
-/// - `side`：阵营 id，用于空中层对地面占用的敌我判定。
+/// - `stack_layers`：允许空中移动进入有地面单位的格（地面单位不阻挡空中）。
+///   默认 false 保持旧行为；游戏可按规则开启。
+/// - `side`：阵营 id，仅在 `stack_layers == false` 时用于敌方地面占用判定。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MoverCaps {
     #[serde(default)]
@@ -23,6 +26,8 @@ pub struct MoverCaps {
     pub foot: bool,
     #[serde(default)]
     pub side: u8,
+    #[serde(default)]
+    pub stack_layers: bool,
 }
 
 /// 双层占用：格 → 阵营 id。地面层与空中层分开（同格可各有 1 个单位）。
@@ -48,10 +53,11 @@ impl Grid {
 
     /// 与 can_step_into 同义，但额外接收空中层占用 air。
     ///
-    /// 空中单位的真实通行规则：
+    /// 空中单位的通行规则：
     /// - 地形不限（可飞越岩石/森林/楼房/水域）；
     /// - 同层不重叠：不能进入已有空中单位的格；
-    /// - 可飞越己方地面单位，但不能飞入敌方地面单位所在格。
+    /// - `stack_layers == true` 时，地面单位无论阵营都可同格停留；
+    ///   否则沿用旧规则，不能飞入敌方地面单位所在格。
     pub fn can_step_into_ex(
         &self,
         h: Hex,
@@ -68,7 +74,10 @@ impl Grid {
                 if air.contains_key(&h) {
                     return false;
                 }
-                // 可飞越己方地面单位；敌方地面单位所在格不可进入
+                if m.stack_layers {
+                    return true; // 地面单位（任意阵营）不阻挡
+                }
+                // 兼容旧规则：不能飞入敌方地面单位所在格。
                 if let Some(occ) = ground.get(&h) {
                     if *occ != m.side {
                         return false;
@@ -281,15 +290,19 @@ mod tests {
     use crate::hex;
 
     fn vehicle(side: u8) -> MoverCaps {
-        MoverCaps { air: false, vehicle: true, foot: false, side }
+        MoverCaps { air: false, vehicle: true, foot: false, side, stack_layers: false }
     }
 
     fn foot(side: u8) -> MoverCaps {
-        MoverCaps { air: false, vehicle: false, foot: true, side }
+        MoverCaps { air: false, vehicle: false, foot: true, side, stack_layers: false }
     }
 
     fn air(side: u8) -> MoverCaps {
-        MoverCaps { air: true, vehicle: false, foot: false, side }
+        MoverCaps { air: true, vehicle: false, foot: false, side, stack_layers: false }
+    }
+
+    fn air_stack(side: u8) -> MoverCaps {
+        MoverCaps { air: true, vehicle: false, foot: false, side, stack_layers: true }
     }
 
     #[test]
@@ -370,8 +383,8 @@ mod tests {
         assert!(r5.contains(&hex::axial_from_offset(2, 4)));
     }
 
-    /// 空中单位规划路径必须避开：已有空中单位所在格、敌方地面单位所在格；
-    /// 但可以飞越己方地面单位。
+    /// 兼容模式（stack_layers=false）：空中单位避开已有空中单位与敌方地面单位，
+    /// 但可飞越己方地面单位。
     #[test]
     fn test_air_path_avoids_occupied_hexes() {
         let map = Grid::new(15, 9);
@@ -396,7 +409,7 @@ mod tests {
         );
         assert!(!path.contains(&air_blk), "空中路径不应穿过已有空中单位所在格：{:?}", path);
 
-        // 敌方地面单位所在格同样不可飞入
+        // 敌方地面单位所在格不可飞入（兼容旧规则）
         let empty_air = BTreeMap::new();
         let mut units: BTreeMap<Hex, u8> = BTreeMap::new();
         let enemy_hex = hex::axial_from_offset(1, 4);
@@ -411,7 +424,7 @@ mod tests {
             false,
             &BTreeMap::new(),
         );
-        assert!(!path2.contains(&enemy_hex), "空中路径不应飞入敌方地面单位所在格：{:?}", path2);
+        assert!(!path2.contains(&enemy_hex), "兼容模式不应飞入敌方地面单位格：{:?}", path2);
 
         // 己方地面单位可以飞越
         let mut units3: BTreeMap<Hex, u8> = BTreeMap::new();
@@ -427,7 +440,50 @@ mod tests {
             false,
             &BTreeMap::new(),
         );
-        assert!(path3.contains(&friend_hex), "空中路径应可飞越己方地面单位：{:?}", path3);
+        assert!(path3.contains(&friend_hex), "兼容模式应可飞越己方地面单位：{:?}", path3);
+    }
+
+    /// 开启 stack_layers 后：空中单位可停在任意地面单位（不分阵营）上方；
+    /// 地面单位本来就不受空中单位阻挡。
+    #[test]
+    fn test_air_and_ground_layers_can_stack_when_enabled() {
+        let map = Grid::new(15, 9);
+        let start = hex::axial_from_offset(0, 4);
+        let target = hex::axial_from_offset(3, 4);
+        let heli = air_stack(0);
+        let empty_air = BTreeMap::new();
+
+        for (side, label) in [(1u8, "敌方"), (0u8, "己方")] {
+            let mut units: BTreeMap<Hex, u8> = BTreeMap::new();
+            let ground_hex = hex::axial_from_offset(1, 4);
+            units.insert(ground_hex, side);
+            let path = map.plan_move(
+                &units,
+                &empty_air,
+                start,
+                target,
+                8,
+                Some(&heli),
+                false,
+                &BTreeMap::new(),
+            );
+            assert!(path.contains(&ground_hex), "空中路径不应被{label}地面单位阻挡：{:?}", path);
+        }
+
+        let mut air_occ: BTreeMap<Hex, u8> = BTreeMap::new();
+        let air_hex = hex::axial_from_offset(1, 4);
+        air_occ.insert(air_hex, 1);
+        let path = map.plan_move(
+            &BTreeMap::new(),
+            &air_occ,
+            start,
+            target,
+            8,
+            Some(&foot(0)),
+            false,
+            &BTreeMap::new(),
+        );
+        assert!(path.contains(&air_hex), "地面路径不应被空中单位阻挡：{:?}", path);
     }
 
     /// 海拔移动：相邻格落差 > 1 不可通行；允许分成多步累计爬升/下降。

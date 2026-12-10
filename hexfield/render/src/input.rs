@@ -32,6 +32,8 @@ pub enum EngineInput {
     Wheel { x: f32, y: f32 },
     /// 点击了某个单位的屏幕兵牌。
     MarkerClick { side: u8, label: String },
+    /// 战术支援的某次弹着已结算；宿主可用它移除延迟显示（等待弹着）的单位。
+    SupportImpact { side: u8, label: String, hex: Hex },
     /// 鼠标镜头手势（左/右键拖动平移、中键/Shift+左键旋转、滚轮缩放）。
     CameraGesture { kind: CameraGestureKind, delta: f32 },
 }

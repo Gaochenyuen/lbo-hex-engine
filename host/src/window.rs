@@ -213,6 +213,7 @@ fn bridge(
             EngineInput::Key { code } => serde_json::json!({"type":"key","code":format!("{code:?}")}),
             EngineInput::Wheel { x, y } => serde_json::json!({"type":"wheel","x":x,"y":y}),
             EngineInput::MarkerClick { side, label } => serde_json::json!({"type":"marker_click","side":side,"label":label}),
+            EngineInput::SupportImpact { side, label, hex } => serde_json::json!({"type":"support_impact","side":side,"label":label,"hex":hex}),
             EngineInput::CameraGesture { kind, delta } => {
                 let k = match kind {
                     hexfield_render::input::CameraGestureKind::Pan => "pan",

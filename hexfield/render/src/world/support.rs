@@ -15,6 +15,7 @@ use super::WorldRoot;
 use crate::camera::{CameraFocus, CameraShake};
 use crate::config::EngineConfig;
 use crate::hexmap::axial_to_world;
+use crate::input::EngineInput;
 use crate::mesh_kit::{rgb, MeshBuilder};
 use crate::registry::{ModelCache, ModelRegistry};
 use crate::view::{AaShotView, Hex, KilledView, WorldView};
@@ -637,6 +638,7 @@ pub fn tick_support(
     mut cache: ResMut<ModelCache>,
     cfg: Res<EngineConfig>,
     mut shake: EventWriter<CameraShake>,
+    mut impacts: EventWriter<EngineInput>,
     mut q: Query<(
         Entity,
         &mut Transform,
@@ -697,6 +699,7 @@ pub fn tick_support(
                         &strike,
                         0.45,
                         &mut shake,
+                        &mut impacts,
                     );
                 }
             }
@@ -799,6 +802,7 @@ pub fn tick_support(
                         &jet.strike,
                         0.55,
                         &mut shake,
+                        &mut impacts,
                     );
                 }
                 continue;
@@ -835,6 +839,7 @@ pub fn tick_support(
                                 &strike,
                                 0.40,
                                 &mut shake,
+                                &mut impacts,
                             );
                         }
                     }
@@ -901,6 +906,7 @@ pub fn tick_support(
                         &strike,
                         0.55,
                         &mut shake,
+                        &mut impacts,
                     );
                 }
             }
@@ -922,6 +928,7 @@ fn land_strike(
     strike: &StrikeSpec,
     shake_strength: f32,
     shake: &mut EventWriter<CameraShake>,
+    impacts: &mut EventWriter<EngineInput>,
 ) {
     spawn_wrecks(
         commands,
@@ -934,6 +941,13 @@ fn land_strike(
         map,
         &strike.killed_units,
     );
+    for k in &strike.killed_units {
+        impacts.write(EngineInput::SupportImpact {
+            side: k.side,
+            label: k.label.clone(),
+            hex: k.hex,
+        });
+    }
     shake.write(CameraShake {
         strength: shake_strength,
     });

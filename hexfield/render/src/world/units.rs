@@ -648,8 +648,12 @@ fn unit_position_at(map: &MapView, u: &UnitView, hex: Hex, air: bool, phase: f32
     unit_position_at_cached(map, None, u, hex, air, phase)
 }
 
+/// 出生缩放动画时长（秒）；超过后立即停止标脏 UnitVisual，避免空闲帧持续触发锚点重发。
+const SPAWN_ANIM_DUR: f32 = 0.28;
+
 /// 每帧更新悬浮、朝向、炮塔、出生缩放；路径移动补间也在这里。
-/// 静止单位走只读快速路径，不触发 `Changed<UnitVisual>` / `Changed<Transform>`。
+/// 静止单位走只读快速路径，不触发 `Changed<UnitVisual>` / `Changed<Transform>`；
+/// 视锥外的空中悬浮与旋翼跳过变换写入，减少无效的全局变换传播与兵牌重投影。
 #[allow(clippy::too_many_arguments)]
 pub fn animate_units(
     mut commands: Commands,
@@ -660,26 +664,27 @@ pub fn animate_units(
         &mut UnitVisual,
         &mut Transform,
         Option<&mut MoveAnim>,
+        Option<&ViewVisibility>,
     )>,
     mut turrets: Query<&mut Transform, (With<TurretPivot>, Without<UnitVisual>)>,
 ) {
     let _perf = crate::perf::span("world.units.animate_units");
     let dt = time.delta_secs().min(0.1);
     let t = time.elapsed_secs();
-    for (e, mut vis, mut tf, anim) in &mut q {
+    for (e, mut vis, mut tf, anim, view_vis) in &mut q {
         let v = vis.as_ref();
         let model_scale = cfg.model_scale(v.air, v.foot);
         let heading_diff = wrap_angle(v.target_heading - v.heading);
         let turret_diff = wrap_angle(v.target_turret - v.turret_heading);
         let scale_ok = (tf.as_ref().scale.x - model_scale).abs() < 1e-4;
-        // 静止地面单位快速跳过；纯悬浮空中单位仅更新 translation.y，不触发 Changed<UnitVisual>。
+        // 静止地面单位快速跳过；纯悬浮空中单位仅在视锥内更新 translation.y，不触发 Changed<UnitVisual>。
         let needs_vis_mut = anim.is_some()
             || v.fire_pose_remaining > 0.0
-            || v.spawn_t < 1.0
+            || v.spawn_t < SPAWN_ANIM_DUR
             || heading_diff.abs() >= 1e-4
             || turret_diff.abs() >= 1e-4;
         if !needs_vis_mut {
-            if v.air {
+            if v.air && v.visible && view_vis.is_none_or(|vv| vv.get()) {
                 let bob = (t * 1.4 + v.bob_phase).sin() * 0.28;
                 tf.translation.y += bob * dt * 2.0;
             }
@@ -692,10 +697,10 @@ pub fn animate_units(
         if vm.fire_pose_remaining > 0.0 {
             vm.fire_pose_remaining = (vm.fire_pose_remaining - dt).max(0.);
         }
-        if vm.spawn_t < 1.0 {
-            vm.spawn_t = (vm.spawn_t + dt).min(1.0);
+        if vm.spawn_t < SPAWN_ANIM_DUR {
+            vm.spawn_t = (vm.spawn_t + dt).min(SPAWN_ANIM_DUR);
         }
-        let spawn_scale = (vm.spawn_t / 0.28).clamp(0.01, 1.0);
+        let spawn_scale = (vm.spawn_t / SPAWN_ANIM_DUR).clamp(0.01, 1.0);
         let desired_scale = Vec3::splat(spawn_scale * model_scale);
         if let Some(mut anim) = anim {
             anim.t += dt;
@@ -754,11 +759,16 @@ pub fn animate_units(
     }
 }
 
-pub fn spin_rotors(time: Res<Time>, mut q: Query<(&mut Transform, &Rotor)>) {
+pub fn spin_rotors(
+    time: Res<Time>,
+    mut q: Query<(&mut Transform, &Rotor, Option<&ViewVisibility>)>,
+) {
     let _perf = crate::perf::span("world.units.spin_rotors");
     let dt = time.delta_secs();
-    for (mut tf, rotor) in &mut q {
-        tf.rotate_local_y(rotor.speed * dt);
+    for (mut tf, rotor, view_vis) in &mut q {
+        if view_vis.is_none_or(|vv| vv.get()) {
+            tf.rotate_local_y(rotor.speed * dt);
+        }
     }
 }
 

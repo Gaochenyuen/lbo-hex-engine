@@ -1371,6 +1371,7 @@ fn bench_orbit_zoom(
         .insert_resource(ClearColor(Color::srgb_u8(8, 12, 17)))
         .add_plugins(
             DefaultPlugins
+                .set(hexfield_render::app::thermal_task_pool_plugin())
                 .set(AssetPlugin {
                     file_path: assets.to_string_lossy().to_string(),
                     ..default()
@@ -1387,6 +1388,7 @@ fn bench_orbit_zoom(
         .add_plugins(hexfield_render::app::EnginePlugin)
         .init_resource::<MeshStatsCache>()
         .add_systems(PostUpdate, record_mesh_stats);
+    hexfield_render::app::configure_low_cpu_schedules(&mut app);
 
     let mut image = Image::new_fill(
         bevy::render::render_resource::Extent3d {
@@ -1525,6 +1527,338 @@ fn bench_orbit_zoom(
             app.update();
         }
         print_camera_visibility_breakdown(tag, app.world_mut());
+    }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct Timeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct Rusage {
+    ru_utime: Timeval,
+    ru_stime: Timeval,
+    _pad: [i64; 14],
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProcCpuSample {
+    user_ms: f64,
+    sys_ms: f64,
+    threads: usize,
+    vol_ctxt: u64,
+    nonvol_ctxt: u64,
+}
+
+fn sample_proc_cpu() -> ProcCpuSample {
+    let mut s = ProcCpuSample::default();
+    #[cfg(unix)]
+    unsafe {
+        let mut ru = std::mem::zeroed::<Rusage>();
+        if getrusage(0 /* RUSAGE_SELF */, &mut ru) == 0 {
+            s.user_ms = ru.ru_utime.tv_sec as f64 * 1000.0 + ru.ru_utime.tv_usec as f64 / 1000.0;
+            s.sys_ms = ru.ru_stime.tv_sec as f64 * 1000.0 + ru.ru_stime.tv_usec as f64 / 1000.0;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("Threads:") {
+                s.threads = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("voluntary_ctxt_switches:") {
+                s.vol_ctxt = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                s.nonvol_ctxt = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    s
+}
+
+#[derive(Resource, Default)]
+struct CpuProfileCounters {
+    frames: usize,
+    changed_tf: usize,
+    changed_gtf: usize,
+    changed_node: usize,
+    changed_unit: usize,
+    total_entities: usize,
+    mesh_entities: usize,
+    ui_nodes: usize,
+}
+
+fn record_cpu_profile_counters(
+    mut cnt: ResMut<CpuProfileCounters>,
+    all_e: Query<Entity>,
+    meshes: Query<(), With<Mesh3d>>,
+    nodes: Query<(), With<Node>>,
+    ch_tf: Query<(), Changed<Transform>>,
+    ch_gtf: Query<(), Changed<GlobalTransform>>,
+    ch_node: Query<(), Changed<Node>>,
+    ch_unit: Query<(), Changed<UnitVisual>>,
+) {
+    cnt.frames += 1;
+    cnt.changed_tf += ch_tf.iter().count();
+    cnt.changed_gtf += ch_gtf.iter().count();
+    cnt.changed_node += ch_node.iter().count();
+    cnt.changed_unit += ch_unit.iter().count();
+    cnt.total_entities = all_e.iter().count();
+    cnt.mesh_entities = meshes.iter().count();
+    cnt.ui_nodes = nodes.iter().count();
+}
+
+fn bench_cpu_profile(
+    label: &str,
+    view: WorldView,
+    detail: ModelDetail,
+    msaa: MsaaLevel,
+    shadows: bool,
+    frames: usize,
+    compute_threads: Option<usize>,
+    no_pipelined: bool,
+    single_exec: bool,
+) {
+    let unit_count = view.units.len() + view.air_units.len();
+    let cfg = EngineConfig {
+        width: 1600,
+        height: 900,
+        model_detail: detail,
+        msaa,
+        shadows,
+        perf_debug: false,
+        fps_cap: 0,
+        ..default()
+    };
+    let assets = resolve_assets_dir(&None);
+    let mut app = App::new();
+    let mut plugins = DefaultPlugins
+        .set(hexfield_render::app::thermal_task_pool_plugin())
+        .set(AssetPlugin {
+            file_path: assets.to_string_lossy().to_string(),
+            ..default()
+        })
+        .set(hexfield_render::device::render_plugin())
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .disable::<WinitPlugin>();
+    if let Some(n) = compute_threads {
+        plugins = plugins.set(TaskPoolPlugin {
+            task_pool_options: TaskPoolOptions {
+                min_total_threads: n + 2,
+                max_total_threads: n + 2,
+                io: bevy::app::TaskPoolThreadAssignmentPolicy {
+                    min_threads: 1,
+                    max_threads: 1,
+                    percent: 0.0,
+                    on_thread_spawn: None,
+                    on_thread_destroy: None,
+                },
+                async_compute: bevy::app::TaskPoolThreadAssignmentPolicy {
+                    min_threads: 1,
+                    max_threads: 1,
+                    percent: 0.0,
+                    on_thread_spawn: None,
+                    on_thread_destroy: None,
+                },
+                compute: bevy::app::TaskPoolThreadAssignmentPolicy {
+                    min_threads: n,
+                    max_threads: n,
+                    percent: 1.0,
+                    on_thread_spawn: None,
+                    on_thread_destroy: None,
+                },
+            },
+        });
+    }
+    if no_pipelined {
+        plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
+    }
+    app.insert_resource(cfg.clone())
+        .insert_resource(AssetRoot(assets.clone()))
+        .insert_resource(ClearColor(Color::srgb_u8(8, 12, 17)))
+        .add_plugins(plugins)
+        .init_state::<AppState>()
+        .add_plugins(hexfield_render::app::EnginePlugin)
+        .init_resource::<CpuProfileCounters>()
+        .add_systems(Last, record_cpu_profile_counters);
+    if single_exec || compute_threads.is_none() {
+        hexfield_render::app::configure_low_cpu_schedules(&mut app);
+    }
+
+    let mut image = Image::new_fill(
+        bevy::render::render_resource::Extent3d {
+            width: cfg.width,
+            height: cfg.height,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        &[0, 0, 0, 255],
+        bevy::render::render_resource::TextureFormat::Bgra8UnormSrgb,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    image.texture_descriptor.usage =
+        bevy::render::render_resource::TextureUsages::TEXTURE_BINDING
+            | bevy::render::render_resource::TextureUsages::COPY_DST
+            | bevy::render::render_resource::TextureUsages::COPY_SRC
+            | bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT;
+    let target = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+    let base_center = hexfield_render::world::terrain::map_center(&view.map);
+
+    app.insert_resource(RenderTargetImage(Some(target)))
+        .insert_resource(HeadlessRender {
+            width: cfg.width,
+            height: cfg.height,
+            frames: 1,
+            output: PathBuf::new(),
+        })
+        .insert_resource(ViewFrame::new(view))
+        .insert_resource(PointerState::default())
+        .insert_resource(NextState::Pending(AppState::InGame));
+
+    while app.plugins_state() == PluginsState::Adding {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.finish();
+    app.cleanup();
+
+    {
+        let mut uf = app.world_mut().resource_mut::<hexfield_render::ui::UiFrame>();
+        uf.tree = Some(build_stress_hud_tree(unit_count, 0));
+        uf.revision = 1;
+    }
+
+    // Warmup & let unit spawn scale (0.28s) / camera settle
+    let warmup_start = Instant::now();
+    for i in 0..240 {
+        app.update();
+        if i >= 40 && warmup_start.elapsed() >= Duration::from_millis(320) {
+            break;
+        }
+    }
+
+    let gpu_name = app
+        .world()
+        .get_resource::<bevy::render::renderer::RenderAdapterInfo>()
+        .map(|a| format!("{} ({:?})", a.name, a.device_type))
+        .unwrap_or_else(|| "unknown".into());
+
+    println!("\n=== CPU THERMAL PROFILE [{label}] ===");
+    println!("  GPU: {gpu_name} | 1600x900 | detail={detail:?} | msaa={msaa:?} | shadows={shadows} | units={unit_count}");
+
+    // 1) Idle battle (stationary camera, stationary ground units, hovering helis if any)
+    {
+        *app.world_mut().resource_mut::<CpuProfileCounters>() = CpuProfileCounters::default();
+        let c0 = sample_proc_cpu();
+        let t0 = Instant::now();
+        for _ in 0..frames {
+            app.update();
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let c1 = sample_proc_cpu();
+        let user_ms = (c1.user_ms - c0.user_ms).max(0.0);
+        let sys_ms = (c1.sys_ms - c0.sys_ms).max(0.0);
+        let cpu_ms = user_ms + sys_ms;
+        let cpu_per_frame = cpu_ms / frames as f64;
+        let wall_per_frame = wall_ms / frames as f64;
+        let core_pct_60fps = cpu_per_frame * 60.0 / 10.0; // % of 1 full CPU core at 60 FPS
+        let vol_pf = (c1.vol_ctxt.saturating_sub(c0.vol_ctxt)) as f64 / frames as f64;
+        let nonvol_pf = (c1.nonvol_ctxt.saturating_sub(c0.nonvol_ctxt)) as f64 / frames as f64;
+        let cnt = app.world().resource::<CpuProfileCounters>();
+        let n = cnt.frames.max(1) as f64;
+        println!(
+            "  [IDLE {frames}f] wall={wall_per_frame:.2} ms/f | total_cpu={cpu_per_frame:.2} ms/f (user={:.2}, sys={:.2}) => @60FPS={core_pct_60fps:.1}% of 1 core | threads={} | ctxt_sw/f={vol_pf:.1}v+{nonvol_pf:.1}nv",
+            user_ms / frames as f64,
+            sys_ms / frames as f64,
+            c1.threads,
+        );
+        println!(
+            "    entities={} (mesh={}, ui_nodes={}) | dirty/f: tf={:.1}, gtf={:.1}, node={:.1}, unit={:.1}",
+            cnt.total_entities,
+            cnt.mesh_entities,
+            cnt.ui_nodes,
+            cnt.changed_tf as f64 / n,
+            cnt.changed_gtf as f64 / n,
+            cnt.changed_node as f64 / n,
+            cnt.changed_unit as f64 / n,
+        );
+    }
+
+    // 2) Active orbit + zoom (continuous camera movement + 0.5s FPS HUD refresh)
+    {
+        *app.world_mut().resource_mut::<CpuProfileCounters>() = CpuProfileCounters::default();
+        let mut times_ms = Vec::with_capacity(frames);
+        let c0 = sample_proc_cpu();
+        let t0 = Instant::now();
+        for f in 0..frames {
+            let phase = f as f32 / frames as f32;
+            let yaw = phase * std::f32::consts::TAU * 2.0;
+            let zoom_wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU * 3.0).cos();
+            let dist = 55.0 + zoom_wave * 205.0;
+            let pitch = 0.55 + 0.55 * (0.5 + 0.5 * (phase * std::f32::consts::TAU * 1.5).sin());
+            let focus = base_center
+                + Vec2::new(
+                    (phase * std::f32::consts::TAU).sin() * 35.0,
+                    (phase * std::f32::consts::TAU).cos() * 25.0,
+                );
+            {
+                let mut rig = app.world_mut().resource_mut::<CameraRig>();
+                rig.yaw = yaw;
+                rig.target_yaw = yaw;
+                rig.distance = dist;
+                rig.target_distance = dist;
+                rig.pitch = pitch;
+                rig.target_pitch = pitch;
+                rig.focus = focus;
+                rig.target_focus = focus;
+            }
+            if f > 0 && f % 30 == 0 {
+                let mut uf = app.world_mut().resource_mut::<hexfield_render::ui::UiFrame>();
+                uf.tree = Some(build_stress_hud_tree(unit_count, (f / 30) as u32));
+                uf.revision += 1;
+            }
+            let ft0 = Instant::now();
+            app.update();
+            times_ms.push(ft0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let c1 = sample_proc_cpu();
+        let user_ms = (c1.user_ms - c0.user_ms).max(0.0);
+        let sys_ms = (c1.sys_ms - c0.sys_ms).max(0.0);
+        let cpu_ms = user_ms + sys_ms;
+        let cpu_per_frame = cpu_ms / frames as f64;
+        let wall_per_frame = wall_ms / frames as f64;
+        let core_pct_60fps = cpu_per_frame * 60.0 / 10.0;
+        let vol_pf = (c1.vol_ctxt.saturating_sub(c0.vol_ctxt)) as f64 / frames as f64;
+        let nonvol_pf = (c1.nonvol_ctxt.saturating_sub(c0.nonvol_ctxt)) as f64 / frames as f64;
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        let p99 = times_ms[(frames * 99 / 100).min(frames - 1)];
+        let max = *times_ms.last().unwrap();
+        let cnt = app.world().resource::<CpuProfileCounters>();
+        let n = cnt.frames.max(1) as f64;
+        println!(
+            "  [ORBIT+ZOOM {frames}f] wall={wall_per_frame:.2} ms/f (p99={p99:.2}, max={max:.2}) | total_cpu={cpu_per_frame:.2} ms/f (user={:.2}, sys={:.2}) => @60FPS={core_pct_60fps:.1}% of 1 core | threads={} | ctxt_sw/f={vol_pf:.1}v+{nonvol_pf:.1}nv",
+            user_ms / frames as f64,
+            sys_ms / frames as f64,
+            c1.threads,
+        );
+        println!(
+            "    dirty/f: tf={:.1}, gtf={:.1}, node={:.1}, unit={:.1}",
+            cnt.changed_tf as f64 / n,
+            cnt.changed_gtf as f64 / n,
+            cnt.changed_node as f64 / n,
+            cnt.changed_unit as f64 / n,
+        );
     }
 }
 
@@ -1671,11 +2005,47 @@ fn main() {
     let skip_gpu = has_flag(&args, "--cpu-only");
     let interaction_only = has_flag(&args, "--interaction");
     let orbit_zoom = has_flag(&args, "--orbit-zoom");
+    let cpu_profile = has_flag(&args, "--cpu-profile");
+    let compute_threads: Option<usize> = arg_value(&args, "--threads").and_then(|s| s.parse().ok());
+    let no_pipelined = has_flag(&args, "--no-pipelined");
+    let single_exec = has_flag(&args, "--single-exec");
     let frames: usize = arg_value(&args, "--frames")
         .and_then(|s| s.parse().ok())
         .unwrap_or(240);
 
     let city_view = load_map_json(Path::new("maps/城市巷战_大会战.json"));
+    if cpu_profile {
+        let mut city = city_view;
+        let mut huge = synthetic_large_map(80, 80);
+        if force_night {
+            city.map.night = true;
+            huge.map.night = true;
+        }
+        let suffix = if force_night { "_night" } else { "" };
+        bench_cpu_profile(
+            &format!("city_51x42{suffix}"),
+            city,
+            detail,
+            msaa,
+            shadows,
+            frames,
+            compute_threads,
+            no_pipelined,
+            single_exec,
+        );
+        bench_cpu_profile(
+            &format!("huge_80x80{suffix}"),
+            huge,
+            detail,
+            msaa,
+            shadows,
+            frames,
+            compute_threads,
+            no_pipelined,
+            single_exec,
+        );
+        return;
+    }
     if let Some(dir) = night_shots_dir {
         let airport_day = load_map_json(Path::new("maps/坚守机场.json"));
         let airport_night = load_map_json(Path::new("maps/坚守机场_夜晚_.json"));

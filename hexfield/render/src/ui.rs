@@ -513,6 +513,10 @@ pub struct UiButtonAction {
 #[derive(Component)]
 pub struct UiProgressFill;
 
+/// 标记可阻塞鼠标或可滚动的 UI 面板，避免 `update_pointer_over_ui` 每帧全量扫描上千个纯布局/文本/兵牌子节点。
+#[derive(Component)]
+struct UiPointerBlocker;
+
 /// 小地图 widget：记录上次烘焙时的 ViewFrame.revision 与内容哈希，仅态势真正变化时重烘。
 #[derive(Component)]
 pub struct UiMinimap {
@@ -783,8 +787,14 @@ fn apply_components(world: &mut World, data: &SpawnData, entity: Entity, node: &
         None
     };
 
+    let blocks_pointer = interactive || bn.overflow.y == bevy::ui::OverflowAxis::Scroll;
     let mut ec = world.entity_mut(entity);
     ec.insert(bn);
+    if blocks_pointer {
+        ec.insert(UiPointerBlocker);
+    } else {
+        ec.remove::<UiPointerBlocker>();
+    }
     ec.insert(BackgroundColor(bg_color));
     ec.insert(BorderColor(border_color));
     ec.insert(BorderRadius::all(Val::Px(style.radius.unwrap_or(0.0))));
@@ -962,12 +972,24 @@ fn sync_cursor_icon(
         (&Interaction, Option<&MarkerButton>),
         Or<(With<UiButtonAction>, With<MarkerButton>)>,
     >,
+    changed_clickable: Query<
+        (),
+        (
+            Or<(With<UiButtonAction>, With<MarkerButton>)>,
+            Or<(Changed<Interaction>, Added<UiButtonAction>, Added<MarkerButton>)>,
+        ),
+    >,
     frame: Option<Res<crate::ViewFrame>>,
+    mut last_marker_pick: Local<Option<bool>>,
 ) {
     // 招募/部署面板打开时兵牌不可选，也不再显示手形；声明式按钮仍可点击。
     let marker_pick = frame
         .map(|f| !f.view.interaction.unit_pick_disabled)
         .unwrap_or(true);
+    if changed_clickable.is_empty() && *last_marker_pick == Some(marker_pick) {
+        return;
+    }
+    *last_marker_pick = Some(marker_pick);
     let hovered = clickable.iter().any(|(i, marker)| {
         matches!(i, Interaction::Hovered | Interaction::Pressed)
             && (marker.is_none() || marker_pick)
@@ -1208,31 +1230,63 @@ fn node_contains_physical_point(
     visible.contains(point)
 }
 
-/// 更新 PointerOverUi / PointerState（旧 update_pointer 逐值移植）。
+#[derive(Default)]
+struct PointerUiCache {
+    last_cursor: Option<Vec2>,
+    last_ui_rev: u64,
+    initialized: bool,
+}
+
+/// 更新 PointerOverUi / PointerState（旧 update_pointer 逐值移植；空闲帧 O(1) 跳过，
+/// 仅扫描带 `UiPointerBlocker` 的可阻塞/滚动面板，避免遍历上千个纯布局/文本/兵牌子节点）。
+#[allow(clippy::too_many_arguments)]
 fn update_pointer_over_ui(
     mut over_res: ResMut<PointerOverUi>,
     mut pointer: ResMut<PointerState>,
+    ui_frame: Res<UiFrame>,
     windows: Query<&Window, With<PrimaryWindow>>,
     interactions: Query<&Interaction, With<Node>>,
-    panels: Query<(
-        &Node,
-        &ComputedNode,
-        &GlobalTransform,
-        Option<&InheritedVisibility>,
-        Option<&CalculatedClip>,
-        Option<&FocusPolicy>,
-    )>,
+    changed_interactions: Query<(), (With<Node>, Changed<Interaction>)>,
+    panels: Query<
+        (
+            &Node,
+            &ComputedNode,
+            &GlobalTransform,
+            Option<&InheritedVisibility>,
+            Option<&CalculatedClip>,
+            Option<&FocusPolicy>,
+        ),
+        With<UiPointerBlocker>,
+    >,
+    changed_panels: Query<
+        (),
+        (
+            With<UiPointerBlocker>,
+            Or<(Changed<Node>, Changed<ComputedNode>, Changed<GlobalTransform>)>,
+        ),
+    >,
+    mut cache: Local<PointerUiCache>,
 ) {
     let _perf = crate::perf::span("ui.pointer");
+    let cursor = windows
+        .iter()
+        .next()
+        .and_then(|w| w.physical_cursor_position());
+    if cache.initialized
+        && cache.last_cursor == cursor
+        && cache.last_ui_rev == ui_frame.revision
+        && changed_interactions.is_empty()
+        && changed_panels.is_empty()
+    {
+        return;
+    }
+    cache.initialized = true;
+    cache.last_cursor = cursor;
+    cache.last_ui_rev = ui_frame.revision;
+
     let mut over = interactions.iter().any(|i| !matches!(i, Interaction::None));
     if !over {
-        if let Some(cursor) = windows
-            .iter()
-            .next()
-            .and_then(|w| w.physical_cursor_position())
-        {
-            // Node 自动 require ScrollPosition/FocusPolicy，不能用 With 判定；
-            // 只匹配真正可滚动或显式 Block 的面板。
+        if let Some(cursor) = cursor {
             over = panels
                 .iter()
                 .any(|(style, node, transform, vis, clip, focus)| {
@@ -1245,8 +1299,12 @@ fn update_pointer_over_ui(
                 });
         }
     }
-    over_res.0 = over;
-    pointer.over_ui = over;
+    if over_res.as_ref().0 != over {
+        over_res.0 = over;
+    }
+    if pointer.as_ref().over_ui != over {
+        pointer.over_ui = over;
+    }
 }
 
 /// 通用滚轮滚动（旧 scroll_panels 逐值移植）：按 UiStack 几何命中定位

@@ -167,16 +167,24 @@ fn camera_input(
         rig.target_yaw -= 1.4 * cfg.camera_speed;
     }
 
-    let over_ui = pointer.over_ui
-        || ui_interactions
-            .iter()
-            .any(|i| !matches!(i, bevy::prelude::Interaction::None));
-
     // 滚轮缩放；UI 上不响应。
     let mut zoom = 0.0;
     for ev in wheel.read() {
         zoom += ev.y;
     }
+    let any_btn_just_pressed = buttons.just_pressed(MouseButton::Left)
+        || buttons.just_pressed(MouseButton::Middle)
+        || buttons.just_pressed(MouseButton::Right);
+    let over_ui = if pointer.over_ui {
+        true
+    } else if zoom != 0.0 || (drag.mode == DragMode::None && any_btn_just_pressed) {
+        ui_interactions
+            .iter()
+            .any(|i| !matches!(i, bevy::prelude::Interaction::None))
+    } else {
+        false
+    };
+
     if !over_ui && zoom != 0.0 {
         rig.target_distance = (rig.target_distance * (1.0 - zoom * 0.12)).clamp(55.0, 360.0);
         input_out.write(crate::input::EngineInput::CameraGesture {
@@ -280,40 +288,70 @@ fn camera_update(
     mut camera: Query<&mut Transform, With<MainCamera>>,
 ) {
     let _perf = crate::perf::span("camera.camera_update");
-    let dt = time.delta_secs().min(0.1);
-    rig.time += dt;
-    let t = 1.0 - (-dt * 8.0).exp();
-    rig.focus = rig.focus.lerp(rig.target_focus, t);
-    rig.yaw += (rig.target_yaw - rig.yaw) * t;
-    rig.pitch += (rig.target_pitch - rig.pitch) * t;
-    rig.distance += (rig.target_distance - rig.distance) * t;
-    rig.focus = Vec2::new(
-        rig.focus
+    let r = rig.as_ref();
+    let clamped_target_focus = Vec2::new(
+        r.target_focus
             .x
-            .clamp(rig.bounds_min.x - 25.0, rig.bounds_max.x + 25.0),
-        rig.focus
+            .clamp(r.bounds_min.x - 25.0, r.bounds_max.x + 25.0),
+        r.target_focus
             .y
-            .clamp(rig.bounds_min.y - 25.0, rig.bounds_max.y + 25.0),
+            .clamp(r.bounds_min.y - 25.0, r.bounds_max.y + 25.0),
     );
-    let (sp, cp) = (rig.pitch.sin(), rig.pitch.cos());
-    let offset = Vec3::new(
-        rig.yaw.sin() * cp * rig.distance,
-        sp * rig.distance,
-        rig.yaw.cos() * cp * rig.distance,
-    );
-    let base = Vec3::new(rig.focus.x, 0.0, rig.focus.y);
-    let look = base + Vec3::Y * 2.0;
-    let shake = if rig.shake > 0.001 {
-        let s = rig.shake * 2.2;
-        rig.shake = (rig.shake - dt * 2.4).max(0.0);
+    let settled = r.shake <= 0.001
+        && (r.focus - clamped_target_focus).length_squared() < 1e-8
+        && (r.yaw - r.target_yaw).abs() < 1e-6
+        && (r.pitch - r.target_pitch).abs() < 1e-6
+        && (r.distance - r.target_distance).abs() < 1e-5;
+    if !settled {
+        let dt = time.delta_secs().min(0.1);
+        let rm = rig.as_mut();
+        if rm.shake > 0.001 {
+            rm.time += dt;
+        }
+        let t = 1.0 - (-dt * 8.0).exp();
+        let next_focus = rm.focus.lerp(clamped_target_focus, t);
+        rm.focus = if (next_focus - clamped_target_focus).length_squared() < 1e-6 {
+            clamped_target_focus
+        } else {
+            next_focus
+        };
+        let dy = rm.target_yaw - rm.yaw;
+        rm.yaw = if dy.abs() < 1e-5 { rm.target_yaw } else { rm.yaw + dy * t };
+        let dp = rm.target_pitch - rm.pitch;
+        rm.pitch = if dp.abs() < 1e-5 { rm.target_pitch } else { rm.pitch + dp * t };
+        let dd = rm.target_distance - rm.distance;
+        rm.distance = if dd.abs() < 1e-4 { rm.target_distance } else { rm.distance + dd * t };
+        rm.focus = Vec2::new(
+            rm.focus
+                .x
+                .clamp(rm.bounds_min.x - 25.0, rm.bounds_max.x + 25.0),
+            rm.focus
+                .y
+                .clamp(rm.bounds_min.y - 25.0, rm.bounds_max.y + 25.0),
+        );
+    }
+    let shake = if rig.as_ref().shake > 0.001 {
+        let dt = time.delta_secs().min(0.1);
+        let rm = rig.as_mut();
+        let s = rm.shake * 2.2;
+        rm.shake = (rm.shake - dt * 2.4).max(0.0);
         Vec3::new(
-            (rig.time * 61.0).sin() * s,
-            (rig.time * 47.0).cos() * s * 0.6,
-            (rig.time * 53.0).sin() * s,
+            (rm.time * 61.0).sin() * s,
+            (rm.time * 47.0).cos() * s * 0.6,
+            (rm.time * 53.0).sin() * s,
         )
     } else {
         Vec3::ZERO
     };
+    let r = rig.as_ref();
+    let (sp, cp) = (r.pitch.sin(), r.pitch.cos());
+    let offset = Vec3::new(
+        r.yaw.sin() * cp * r.distance,
+        sp * r.distance,
+        r.yaw.cos() * cp * r.distance,
+    );
+    let base = Vec3::new(r.focus.x, 0.0, r.focus.y);
+    let look = base + Vec3::Y * 2.0;
     for mut tf in &mut camera {
         let mut desired = Transform::from_translation(base + offset + shake);
         desired.look_at(look + shake * 0.3, Vec3::Y);

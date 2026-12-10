@@ -1042,16 +1042,24 @@ pub fn sync_support_markers(
     }
 }
 
-/// 待抵达标记的脉冲环呼吸。
+/// 待抵达标记的脉冲环呼吸（仅视锥内更新，避免视锥外触发无意义变换传播）。
 pub fn animate_support_markers(
     time: Res<Time>,
-    mut rings: Query<(&mut Transform, &SupportMarkerRing), With<SupportMarkerRing>>,
+    mut rings: Query<
+        (&mut Transform, &SupportMarkerRing, Option<&ViewVisibility>),
+        With<SupportMarkerRing>,
+    >,
 ) {
     let _perf = crate::perf::span("world.support.animate_support_markers");
+    if rings.is_empty() {
+        return;
+    }
     let t = time.elapsed_secs();
-    for (mut tf, ring) in &mut rings {
-        let s = 5.2 + (t * 4.6 + ring.phase).sin() * 0.5;
-        tf.scale = Vec3::splat(s);
+    for (mut tf, ring, view_vis) in &mut rings {
+        if view_vis.is_none_or(|vv| vv.get()) {
+            let s = 5.2 + (t * 4.6 + ring.phase).sin() * 0.5;
+            tf.scale = Vec3::splat(s);
+        }
     }
 }
 

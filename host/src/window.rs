@@ -19,8 +19,39 @@ use crate::game::{ContentRoot, GameManifest};
 use std::path::Path;
 use std::sync::Mutex;
 
+/// 预缓存常用脚本函数句柄，避免每帧 60 次 Lua 表字符串哈希查找与 serde 封包。
+pub struct CachedBridge {
+    pub vm: crate::lua::GameVm,
+    fn_on_input: Option<mlua::Function>,
+    fn_tick: Option<mlua::Function>,
+    fn_revision: Option<mlua::Function>,
+    fn_ui_revision: Option<mlua::Function>,
+    fn_get_view: Option<mlua::Function>,
+    fn_get_ui: Option<mlua::Function>,
+}
+
+impl CachedBridge {
+    fn new(vm: crate::lua::GameVm) -> Self {
+        let fn_on_input = vm.game.get("on_input").ok();
+        let fn_tick = vm.game.get("tick").ok();
+        let fn_revision = vm.game.get("revision").ok();
+        let fn_ui_revision = vm.game.get("ui_revision").ok();
+        let fn_get_view = vm.game.get("get_view").ok();
+        let fn_get_ui = vm.game.get("get_ui").ok();
+        Self {
+            vm,
+            fn_on_input,
+            fn_tick,
+            fn_revision,
+            fn_ui_revision,
+            fn_get_view,
+            fn_get_ui,
+        }
+    }
+}
+
 #[derive(Resource)]
-pub struct LuaBridge(pub Mutex<crate::lua::GameVm>);
+pub struct LuaBridge(pub Mutex<CachedBridge>);
 
 /// 清单中的窗口标题，避免把游戏名称写死在窗口系统里。
 #[derive(Resource)]
@@ -34,23 +65,27 @@ struct AppliedRevision {
     scene: u64,
 }
 
-fn script_u64(vm: &crate::lua::GameVm, name: &str) -> Option<u64> {
-    let v = call_opt(vm, name, &[])?;
-    match v {
-        Value::Integer(i) => Some(i.max(0) as u64),
-        Value::Number(n) => Some(n.max(0.0) as u64),
-        _ => None,
+fn call_cached_u64(f: Option<&mlua::Function>, name: &str) -> Option<u64> {
+    let f = f?;
+    match f.call::<Value>(()) {
+        Ok(Value::Integer(i)) => Some(i.max(0) as u64),
+        Ok(Value::Number(n)) => Some(n.max(0.0) as u64),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("[game.{name}] {e}");
+            None
+        }
     }
 }
 
 fn fetch_frames(
-    vm: &crate::lua::GameVm,
+    cb: &CachedBridge,
     view: &mut ViewFrame,
     ui: &mut UiFrame,
     applied: &mut AppliedRevision,
 ) {
-    let view_rev = script_u64(vm, "revision").unwrap_or(0);
-    let ui_rev = script_u64(vm, "ui_revision").unwrap_or(view_rev);
+    let view_rev = call_cached_u64(cb.fn_revision.as_ref(), "revision").unwrap_or(0);
+    let ui_rev = call_cached_u64(cb.fn_ui_revision.as_ref(), "ui_revision").unwrap_or(view_rev);
     if view_rev != applied.view {
         applied.view = view_rev;
         let cached_scene = if applied.scene > 0 && view.view.map.cols > 0 {
@@ -58,40 +93,46 @@ fn fetch_frames(
         } else {
             Value::Nil
         };
-        if let Some(v) = call_opt(vm, "get_view", &[cached_scene]) {
-            match vm.lua.from_value::<WorldView>(v) {
-                Ok(mut w) => {
-                    if applied.scene > 0
-                        && w.scene_revision == applied.scene
-                        && w.map.cols == view.view.map.cols
-                        && w.map.rows == view.view.map.rows
-                        && w.map.obstacles.is_empty()
-                        && w.map.forests.is_empty()
-                        && w.map.buildings.is_empty()
-                        && w.map.water.is_empty()
-                        && w.map.roads.is_empty()
-                        && w.map.elevations.is_empty()
-                    {
-                        let night = w.map.night;
-                        std::mem::swap(&mut w.map, &mut view.view.map);
-                        w.map.night = night;
+        if let Some(f) = cb.fn_get_view.as_ref() {
+            match f.call::<Value>(cached_scene) {
+                Ok(v) => match cb.vm.lua.from_value::<WorldView>(v) {
+                    Ok(mut w) => {
+                        if applied.scene > 0
+                            && w.scene_revision == applied.scene
+                            && w.map.cols == view.view.map.cols
+                            && w.map.rows == view.view.map.rows
+                            && w.map.obstacles.is_empty()
+                            && w.map.forests.is_empty()
+                            && w.map.buildings.is_empty()
+                            && w.map.water.is_empty()
+                            && w.map.roads.is_empty()
+                            && w.map.elevations.is_empty()
+                        {
+                            let night = w.map.night;
+                            std::mem::swap(&mut w.map, &mut view.view.map);
+                            w.map.night = night;
+                        }
+                        applied.scene = w.scene_revision;
+                        view.view = w;
                     }
-                    applied.scene = w.scene_revision;
-                    view.view = w;
-                }
-                Err(e) => eprintln!("[视图转换] {e}"),
+                    Err(e) => eprintln!("[视图转换] {e}"),
+                },
+                Err(e) => eprintln!("[game.get_view] {e}"),
             }
         }
     }
     if ui_rev != applied.ui {
         applied.ui = ui_rev;
-        if let Some(v) = call_opt(vm, "get_ui", &[]) {
-            match vm.lua.from_value::<UiTree>(v) {
-                Ok(tree) => {
-                    ui.tree = Some(tree);
-                    ui.revision += 1;
-                }
-                Err(e) => eprintln!("[UI 转换] {e}"),
+        if let Some(f) = cb.fn_get_ui.as_ref() {
+            match f.call::<Value>(()) {
+                Ok(v) => match cb.vm.lua.from_value::<UiTree>(v) {
+                    Ok(tree) => {
+                        ui.tree = Some(tree);
+                        ui.revision += 1;
+                    }
+                    Err(e) => eprintln!("[UI 转换] {e}"),
+                },
+                Err(e) => eprintln!("[game.get_ui] {e}"),
             }
         }
     }
@@ -119,7 +160,7 @@ pub fn run(entry: &Path, assets: &Path, root: &Path, manifest: &GameManifest) {
     })).expect("空 WorldView");
     app.insert_resource(ViewFrame::new(empty))
         .init_resource::<AppliedRevision>()
-        .insert_resource(LuaBridge(Mutex::new(vm)))
+        .insert_resource(LuaBridge(Mutex::new(CachedBridge::new(vm))))
         .insert_resource(WindowTitle(manifest.title().to_string()))
         .insert_resource(manifest.clone())
         .insert_resource(ContentRoot(root.to_path_buf()))
@@ -185,13 +226,13 @@ fn initial_frames(
     mut screen: ResMut<NextState<AppState>>,
     mut exit: EventWriter<AppExit>,
 ) {
-    let vm = bridge.0.lock().unwrap();
+    let cb = bridge.0.lock().unwrap();
     // 先创建对局（game.init），再按 revision 取首帧视图/HUD。
-    if let Some(resp) = call_opt(&vm, "init", &[]) {
-        apply_response(&vm, resp, &mut view, &mut ui, &mut screen, &mut exit);
+    if let Some(resp) = call_opt(&cb.vm, "init", &[]) {
+        apply_response(&cb.vm, resp, &mut view, &mut ui, &mut screen, &mut exit);
     }
     *applied = AppliedRevision::default();
-    fetch_frames(&vm, &mut view, &mut ui, &mut applied);
+    fetch_frames(&cb, &mut view, &mut ui, &mut applied);
 }
 
 fn bridge(
@@ -205,41 +246,50 @@ fn bridge(
     mut screen: ResMut<NextState<AppState>>,
     mut exit: EventWriter<AppExit>,
 ) {
+    let has_events = !inputs.is_empty() || !actions.is_empty();
     let mut events: Vec<serde_json::Value> = Vec::new();
-    for ev in inputs.read() {
-        let j = match ev {
-            EngineInput::Hover { hex } => serde_json::json!({"type":"hover","hex":hex}),
-            EngineInput::Click { hex } => serde_json::json!({"type":"click","hex":hex}),
-            EngineInput::Key { code } => serde_json::json!({"type":"key","code":format!("{code:?}")}),
-            EngineInput::Wheel { x, y } => serde_json::json!({"type":"wheel","x":x,"y":y}),
-            EngineInput::MarkerClick { side, label } => serde_json::json!({"type":"marker_click","side":side,"label":label}),
-            EngineInput::SupportImpact { side, label, hex } => serde_json::json!({"type":"support_impact","side":side,"label":label,"hex":hex}),
-            EngineInput::CameraGesture { kind, delta } => {
-                let k = match kind {
-                    hexfield_render::input::CameraGestureKind::Pan => "pan",
-                    hexfield_render::input::CameraGestureKind::Rotate => "rotate",
-                    hexfield_render::input::CameraGestureKind::Zoom => "zoom",
-                };
-                serde_json::json!({"type":"camera_gesture","kind":k,"delta":delta})
-            }
-        };
-        events.push(j);
-    }
-    for a in actions.read() {
-        events.push(serde_json::json!({"type":"ui_action","id":a.id,"kind":a.kind,"payload":a.payload}));
-    }
-    let dt = time.delta_secs();
-    let vm = bridge.0.lock().unwrap();
-    if !events.is_empty() {
-        let ev = vm.lua.to_value(&events).unwrap_or(Value::Nil);
-        if let Some(resp) = call_opt(&vm, "on_input", &[ev, vm.lua.to_value(&dt).unwrap_or(Value::Nil)]) {
-            apply_response(&vm, resp, &mut view, &mut ui, &mut screen, &mut exit);
+    if has_events {
+        for ev in inputs.read() {
+            let j = match ev {
+                EngineInput::Hover { hex } => serde_json::json!({"type":"hover","hex":hex}),
+                EngineInput::Click { hex } => serde_json::json!({"type":"click","hex":hex}),
+                EngineInput::Key { code } => serde_json::json!({"type":"key","code":format!("{code:?}")}),
+                EngineInput::Wheel { x, y } => serde_json::json!({"type":"wheel","x":x,"y":y}),
+                EngineInput::MarkerClick { side, label } => serde_json::json!({"type":"marker_click","side":side,"label":label}),
+                EngineInput::SupportImpact { side, label, hex } => serde_json::json!({"type":"support_impact","side":side,"label":label,"hex":hex}),
+                EngineInput::CameraGesture { kind, delta } => {
+                    let k = match kind {
+                        hexfield_render::input::CameraGestureKind::Pan => "pan",
+                        hexfield_render::input::CameraGestureKind::Rotate => "rotate",
+                        hexfield_render::input::CameraGestureKind::Zoom => "zoom",
+                    };
+                    serde_json::json!({"type":"camera_gesture","kind":k,"delta":delta})
+                }
+            };
+            events.push(j);
+        }
+        for a in actions.read() {
+            events.push(serde_json::json!({"type":"ui_action","id":a.id,"kind":a.kind,"payload":a.payload}));
         }
     }
-    // 播放/定时器推进（脚本无 tick 时零开销）
-    if let Some(resp) = call_opt(&vm, "tick", &[vm.lua.to_value(&dt).unwrap_or(Value::Nil)]) {
-        apply_response(&vm, resp, &mut view, &mut ui, &mut screen, &mut exit);
+    let dt_val = Value::Number(time.delta_secs() as f64);
+    let cb = bridge.0.lock().unwrap();
+    if !events.is_empty() {
+        if let Some(f) = cb.fn_on_input.as_ref() {
+            let ev = cb.vm.lua.to_value(&events).unwrap_or(Value::Nil);
+            match f.call::<Value>((ev, dt_val.clone())) {
+                Ok(resp) => apply_response(&cb.vm, resp, &mut view, &mut ui, &mut screen, &mut exit),
+                Err(e) => eprintln!("[game.on_input] {e}"),
+            }
+        }
+    }
+    // 播放/定时器推进（使用预缓存函数句柄与直接 f64 传参，零表查找/serde 开销）
+    if let Some(f) = cb.fn_tick.as_ref() {
+        match f.call::<Value>(dt_val) {
+            Ok(resp) => apply_response(&cb.vm, resp, &mut view, &mut ui, &mut screen, &mut exit),
+            Err(e) => eprintln!("[game.tick] {e}"),
+        }
     }
     // 交互/AI 播放都会 bump 脚本 revision；变化时才重建视图与 UI。
-    fetch_frames(&vm, &mut view, &mut ui, &mut applied);
+    fetch_frames(&cb, &mut view, &mut ui, &mut applied);
 }

@@ -167,7 +167,12 @@ pub struct MarkerSyncState {
     last_cam_matrix: Option<Mat4>,
     last_viewport: (u32, u32),
     last_proj_revision: u64,
+    last_guide_revision: u64,
     last_model_scales: (u16, u16, u16),
+    /// `(side, label) -> UnitMarker Entity` 索引，支持单单位移动时的 O(1) 增量重投影。
+    marker_entities: HashMap<(u8, String), Entity>,
+    /// 复用的屏幕投影缓冲，避免镜头移动时逐帧堆分配。
+    projected_buf: Vec<crate::presentation::ScreenMarker>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,7 +195,8 @@ pub fn sync_markers(
     )>,
     external: Option<Res<ExternalMarkers>>,
     visuals: Query<(&MarkerAnchor, &Transform)>,
-    changed_visuals: Query<(), (With<MarkerAnchor>, Or<(Changed<Transform>, Changed<MarkerAnchor>)>)>,
+    changed_anchors: Query<(), Changed<MarkerAnchor>>,
+    changed_transforms: Query<(&MarkerAnchor, &Transform), Changed<Transform>>,
     camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     headless: Option<Res<crate::config::HeadlessRender>>,
@@ -245,6 +251,7 @@ pub fn sync_markers(
                 removed_markers.insert(e);
                 commands.entity(e).despawn();
             }
+            state.marker_entities.clear();
         }
 
         let mut seen: HashSet<(u8, String)> = HashSet::with_capacity(view.units.len() + view.air_units.len());
@@ -255,9 +262,11 @@ pub fn sync_markers(
             }
             if let Some((entity, model, faction)) = existing.remove(&k) {
                 if model == u.model && faction == u.faction {
+                    state.marker_entities.insert(k, entity);
                     continue;
                 }
                 removed_markers.insert(entity);
+                state.marker_entities.remove(&k);
                 commands.entity(entity).despawn();
             }
             spawned_any = true;
@@ -283,6 +292,7 @@ pub fn sync_markers(
                     ChildOf(root),
                 ))
                 .id();
+            state.marker_entities.insert(k, chip);
             commands.entity(chip).with_children(|p| {
                 // 压制圆点行：位于血条上方，按需生成实际数量的圆点。
                 let pip_count = u.display_suppression.clamp(0, MAX_PIPS as i32) as usize;
@@ -375,8 +385,9 @@ pub fn sync_markers(
         }
 
         // 视图里消失的单位直接移除兵牌（播放延迟由游戏侧连续视图表达）。
-        for (_, (e, _, _)) in existing.drain() {
+        for (k, (e, _, _)) in existing.drain() {
             removed_markers.insert(e);
+            state.marker_entities.remove(&k);
             commands.entity(e).despawn();
         }
         state.needs_stat_refresh = true;
@@ -410,85 +421,142 @@ pub fn sync_markers(
         (Some(_), None) => true,
         _ => true,
     };
-    let anchors_changed = !changed_visuals.is_empty();
-    let needs_projection = rebuild_all
+    let anchors_meta_changed = !changed_anchors.is_empty();
+    let transforms_changed = !changed_transforms.is_empty();
+    let full_projection = rebuild_all
         || roster_changed
         || state.needs_stat_refresh
         || cam_changed
-        || anchors_changed
+        || anchors_meta_changed
         || external.is_some()
         || state.last_viewport != viewport_key
         || state.last_proj_revision != view.revision
         || state.last_model_scales != model_scales;
 
-    if !needs_projection {
+    if !full_projection && !transforms_changed {
         return;
     }
 
-    // 仅在视图版本变化或刚生成新兵牌时刷新血条与压制圆点（单位出生缩放/悬浮动画无需全员重扫血条与压制圆点）。
+    // 快速增量路径：镜头和单位属性都没变，仅少数单位移动/直升机悬浮 → 只重投影变更的几个单位，
+    // 跳过全员投影、HashMap/HashSet 分配与血条/边框遍历。
+    if !full_projection && transforms_changed {
+        let (cam, transform, _) = cam_info.unwrap();
+        let mut p1 = marker_queries.p1();
+        for (anchor, tf) in &changed_transforms {
+            let Some(&marker_entity) = state
+                .marker_entities
+                .get(&(anchor.side, anchor.label.clone()))
+            else {
+                continue;
+            };
+            let Ok((_, marker, mut node, mut vis)) = p1.get_mut(marker_entity) else {
+                continue;
+            };
+            let Some(projected) = anchor.screen_marker(tf.translation, cam, transform, &cfg) else {
+                set_display(&mut node, Display::None);
+                set_visibility(&mut vis, Visibility::Hidden);
+                continue;
+            };
+            let screen = Vec2::from_array(projected.screen);
+            if screen.x < -80.0
+                || screen.y < -40.0
+                || screen.x > view_w + 80.0
+                || screen.y > view_h + 40.0
+            {
+                set_display(&mut node, Display::None);
+                set_visibility(&mut vis, Visibility::Hidden);
+            } else {
+                set_display(&mut node, Display::Flex);
+                set_visibility(&mut vis, Visibility::Visible);
+                let stag = (marker.label.chars().next().map(|c| c as u32).unwrap_or(0) % 4) as f32
+                    * 9.0
+                    * cfg.model_scale(marker.air, marker.foot);
+                set_node_left(&mut node, screen.x - mark_w * 0.5);
+                set_node_top(&mut node, screen.y - (mark_h + 5.0) - stag);
+            }
+        }
+        return;
+    }
+
+    // 仅在视图版本变化或刚生成新兵牌时刷新压制圆点与引导高亮边框。
     let refresh_stats = roster_changed || state.needs_stat_refresh;
+    let refresh_guide = rebuild_all
+        || refresh_stats
+        || state.last_guide_revision != view.revision;
+    let refresh_hp = rebuild_all
+        || refresh_stats
+        || anchors_meta_changed
+        || external.is_some();
     if !spawned_any {
         state.needs_stat_refresh = false;
     }
 
-    let projected;
-    let anchors = if let Some(external) = &external {
+    state.last_viewport = viewport_key;
+    state.last_proj_revision = view.revision;
+    state.last_model_scales = model_scales;
+    if refresh_guide {
+        state.last_guide_revision = view.revision;
+    }
+
+    let anchors: &[crate::presentation::ScreenMarker] = if let Some(external) = &external {
         &external.0
     } else {
         let (cam, transform, mat) = cam_info.unwrap();
         state.last_cam_matrix = Some(mat);
-        projected = visuals
-            .iter()
-            .filter_map(|(v, tf)| v.screen_marker(tf.translation, cam, transform, &cfg))
-            .collect();
-        &projected
+        state.projected_buf.clear();
+        state.projected_buf.extend(
+            visuals
+                .iter()
+                .filter_map(|(v, tf)| v.screen_marker(tf.translation, cam, transform, &cfg)),
+        );
+        &state.projected_buf
     };
-    state.last_viewport = viewport_key;
-    state.last_proj_revision = view.revision;
-    state.last_model_scales = model_scales;
 
     let positions: HashMap<(u8, &str), &crate::presentation::ScreenMarker> = anchors
         .iter()
         .map(|m| ((m.side, m.label.as_str()), m))
         .collect();
 
-    let guide: HashSet<(u8, &str)> = view
-        .interaction
-        .guide_markers
-        .iter()
-        .map(|m| (m.side, m.label.as_str()))
-        .collect();
-    for (button, mut node, mut bg, mut border) in &mut marker_queries.p4() {
-        let on = guide.contains(&(button.side, button.label.as_str()));
-        let border_width = Val::Px(if on { 3.0 } else { 1.0 });
-        if node.border.left != border_width {
-            node.border = UiRect::all(border_width);
-        }
-        let desired_bg = if on {
-            Color::srgba(0.16, 0.13, 0.06, 0.96)
-        } else {
-            Color::srgba(0.04, 0.055, 0.05, 0.88)
-        };
-        if bg.0 != desired_bg {
-            bg.0 = desired_bg;
-        }
-        let side_color = crate::badges::side_color(&view.sides, button.side);
-        let desired_border = if on {
-            Color::srgb_u8(255, 205, 90)
-        } else {
-            side_color.with_alpha(0.72)
-        };
-        if border.0 != desired_border {
-            border.0 = desired_border;
+    if refresh_guide {
+        let guide: HashSet<(u8, &str)> = view
+            .interaction
+            .guide_markers
+            .iter()
+            .map(|m| (m.side, m.label.as_str()))
+            .collect();
+        for (button, mut node, mut bg, mut border) in &mut marker_queries.p4() {
+            let on = guide.contains(&(button.side, button.label.as_str()));
+            let border_width = Val::Px(if on { 3.0 } else { 1.0 });
+            if node.as_ref().border.left != border_width {
+                node.border = UiRect::all(border_width);
+            }
+            let desired_bg = if on {
+                Color::srgba(0.16, 0.13, 0.06, 0.96)
+            } else {
+                Color::srgba(0.04, 0.055, 0.05, 0.88)
+            };
+            if bg.as_ref().0 != desired_bg {
+                bg.0 = desired_bg;
+            }
+            let side_color = crate::badges::side_color(&view.sides, button.side);
+            let desired_border = if on {
+                Color::srgb_u8(255, 205, 90)
+            } else {
+                side_color.with_alpha(0.72)
+            };
+            if border.as_ref().0 != desired_border {
+                border.0 = desired_border;
+            }
         }
     }
 
-    // 血条只依赖锚点的 HP，必须随锚点刷新；不能绑在 `refresh_stats` 上，
-    // 否则单位受创但名单未变时会一直显示旧血量，直到下一次点击/视图版本变化。
-    for (bar, mut node) in &mut marker_queries.p2() {
-        if let Some(anchor) = positions.get(&(bar.side, bar.label.as_str())) {
-            let ratio = (anchor.hp as f32 / anchor.max_hp.max(1) as f32).clamp(0.0, 1.0);
-            set_node_width(&mut node, mark_w * ratio);
+    // 血条只依赖锚点的 HP，仅在锚点属性/名单变化时刷新，纯镜头平移/缩放完全跳过。
+    if refresh_hp {
+        for (bar, mut node) in &mut marker_queries.p2() {
+            if let Some(anchor) = positions.get(&(bar.side, bar.label.as_str())) {
+                let ratio = (anchor.hp as f32 / anchor.max_hp.max(1) as f32).clamp(0.0, 1.0);
+                set_node_width(&mut node, mark_w * ratio);
+            }
         }
     }
 
@@ -527,6 +595,7 @@ pub fn sync_markers(
     for (_, marker, mut node, mut vis) in &mut marker_queries.p1() {
         let Some(anchor) = positions.get(&(marker.side, marker.label.as_str())) else {
             set_display(&mut node, Display::None);
+            set_visibility(&mut vis, Visibility::Hidden);
             continue;
         };
         let screen = Vec2::from_array(anchor.screen);
@@ -536,6 +605,7 @@ pub fn sync_markers(
             || screen.y > view_h + 40.0
         {
             set_display(&mut node, Display::None);
+            set_visibility(&mut vis, Visibility::Hidden);
         } else {
             set_display(&mut node, Display::Flex);
             set_visibility(&mut vis, Visibility::Visible);
@@ -588,7 +658,7 @@ fn set_visibility(vis: &mut Mut<Visibility>, value: Visibility) {
 
 #[inline]
 fn px_differs(cur: Val, px: f32) -> bool {
-    !matches!(cur, Val::Px(old) if (old - px).abs() < 0.25)
+    !matches!(cur, Val::Px(old) if (old - px).abs() < 0.5)
 }
 
 #[inline]

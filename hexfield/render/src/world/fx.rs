@@ -106,7 +106,7 @@ pub fn sync_smoke_field(
     root: Query<Entity, With<WorldRoot>>,
     assets: Res<WorldAssets>,
     terrain_cache: Res<super::terrain::TerrainCache>,
-    mut puffs: Query<(Entity, &CellSmoke, &mut Transform)>,
+    mut puffs: Query<(Entity, &CellSmoke, &mut Transform, Option<&ViewVisibility>)>,
     mut last_reported: Local<usize>,
     mut last_spawn_key: Local<(u64, u64)>,
 ) {
@@ -128,13 +128,16 @@ pub fn sync_smoke_field(
         HashSet::new()
     };
 
-    for (entity, smoke, mut tf) in &mut puffs {
+    for (entity, smoke, mut tf, view_vis) in &mut puffs {
         let Some(&turns) = view.smoke.get(&smoke.hex) else {
             commands.entity(entity).despawn();
             continue;
         };
         if check_spawns {
             seen.insert((smoke.hex, smoke.slot));
+        }
+        if !view_vis.is_none_or(|vv| vv.get()) {
+            continue;
         }
         let wave = now * 0.55 + smoke.phase;
         let drift = Vec3::new(
@@ -269,6 +272,9 @@ pub fn process_visuals(
     )>,
 ) {
     let _perf = crate::perf::span("world.fx.process_visuals");
+    if queue.items.is_empty() {
+        return;
+    }
     let (Some(frame), Ok(root)) = (frame, root.single()) else {
         return;
     };

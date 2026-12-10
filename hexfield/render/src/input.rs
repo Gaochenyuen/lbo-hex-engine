@@ -94,11 +94,14 @@ fn pick_and_click(
         *click = None;
         return;
     }
-    let over_ui = pointer.over_ui
-        || over_ui_res.0
-        || ui_interactions
+    let mut over_ui = pointer.over_ui || over_ui_res.0;
+    if !over_ui
+        && (buttons.just_pressed(MouseButton::Left) || buttons.just_released(MouseButton::Left))
+    {
+        over_ui = ui_interactions
             .iter()
             .any(|i| !matches!(i, bevy::prelude::Interaction::None));
+    }
     if over_ui {
         *click = None;
         return;

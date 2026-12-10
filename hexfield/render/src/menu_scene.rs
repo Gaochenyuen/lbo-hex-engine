@@ -88,7 +88,7 @@ fn spawn_diorama(
         DirectionalLight {
             color: Color::srgb_u8(255, 235, 205),
             illuminance: 10_000.0,
-            shadows_enabled: true,
+            shadows_enabled: cfg.shadows,
             ..default()
         },
         Transform::from_xyz(30.0, 55.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),

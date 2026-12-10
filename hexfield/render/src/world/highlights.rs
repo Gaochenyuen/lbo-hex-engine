@@ -454,6 +454,15 @@ fn set_tf_if_changed(tf: &mut Mut<Transform>, translation: Vec3, scale: Vec3) {
     }
 }
 
+#[derive(Default)]
+pub struct RingSyncCache {
+    selected_entity: Option<(u8, String, Entity)>,
+    last_had_sel: bool,
+    last_hover: Option<Hex>,
+    last_scene: u64,
+    initialized: bool,
+}
+
 /// 选中/悬停环跟随单位/格子（仅在位置/可见性变化时写入组件，避免静态帧触发变更检测）。
 #[allow(clippy::too_many_arguments)]
 pub fn update_rings(
@@ -461,9 +470,9 @@ pub fn update_rings(
     frame: Option<Res<ViewFrame>>,
     terrain_cache: Res<TerrainCache>,
     local_hover: Res<crate::input::HoverHex>,
-    visuals: Query<(&UnitVisual, &Transform), With<UnitVisual>>,
+    visuals: Query<(Entity, &UnitVisual, &Transform), With<UnitVisual>>,
     mut selection: Query<
-        (&mut Transform, &mut Visibility),
+        (&mut Transform, &mut Visibility, Option<&ViewVisibility>),
         (With<SelectionRing>, Without<HoverRing>, Without<UnitVisual>),
     >,
     mut hover: Query<
@@ -490,6 +499,7 @@ pub fn update_rings(
             Without<UnitVisual>,
         ),
     >,
+    mut cache: Local<RingSyncCache>,
 ) {
     let _perf = crate::perf::span("world.highlights.update_rings");
     let Some(frame) = frame else {
@@ -497,6 +507,21 @@ pub fn update_rings(
     };
     let view = &frame.view;
     let interaction = &view.interaction;
+    let sel_vis = interaction.selected.as_ref();
+    let hover_target = local_hover.0.or(interaction.hover);
+    if cache.initialized
+        && cache.last_scene == view.scene_revision
+        && sel_vis.is_none()
+        && !cache.last_had_sel
+        && cache.last_hover == hover_target
+    {
+        return;
+    }
+    cache.initialized = true;
+    cache.last_scene = view.scene_revision;
+    cache.last_had_sel = sel_vis.is_some();
+    cache.last_hover = hover_target;
+
     let use_cache = terrain_cache.scene_revision == view.scene_revision && terrain_cache.cols > 0;
     let surface_y = |h: Hex| {
         if use_cache {
@@ -506,22 +531,39 @@ pub fn update_rings(
         }
     };
     let t = time.elapsed_secs();
-    let sel_vis = interaction.selected.as_ref();
     let sel_tf = sel_vis.and_then(|s| {
-        visuals
+        if let Some((cs, ref cl, ce)) = cache.selected_entity {
+            if cs == s.side && cl == &s.label {
+                if let Ok((_, v, _)) = visuals.get(ce) {
+                    if v.side == s.side && v.label == s.label {
+                        let c = hexmap::axial_to_world(v.logical);
+                        let y = surface_y(v.logical) + 0.18;
+                        return Some((Vec3::new(c.x, y, c.y), v.air));
+                    }
+                }
+            }
+        }
+        let found = visuals
             .iter()
-            .find(|(v, _)| v.side == s.side && v.label == s.label)
-            .map(|(v, _tf)| {
-                let c = hexmap::axial_to_world(v.logical);
-                let y = surface_y(v.logical) + 0.18;
-                (Vec3::new(c.x, y, c.y), v.air)
-            })
+            .find(|(_, v, _)| v.side == s.side && v.label == s.label);
+        if let Some((e, v, _)) = found {
+            cache.selected_entity = Some((s.side, s.label.clone(), e));
+            let c = hexmap::axial_to_world(v.logical);
+            let y = surface_y(v.logical) + 0.18;
+            Some((Vec3::new(c.x, y, c.y), v.air))
+        } else {
+            cache.selected_entity = None;
+            None
+        }
     });
-    for (mut tf, mut vis) in &mut selection {
+    for (mut tf, mut vis, view_vis) in &mut selection {
         if let Some((p, air)) = sel_tf {
+            let was_vis = *vis.as_ref() == Visibility::Visible;
             set_vis_if_changed(&mut vis, Visibility::Visible);
-            let s = 1.0 + (t * 2.4).sin() * 0.05;
-            set_tf_if_changed(&mut tf, p, Vec3::splat(if air { s * 0.95 } else { s }));
+            if !was_vis || view_vis.is_none_or(|vv| vv.get()) {
+                let s = 1.0 + (t * 2.4).sin() * 0.05;
+                set_tf_if_changed(&mut tf, p, Vec3::splat(if air { s * 0.95 } else { s }));
+            }
         } else {
             set_vis_if_changed(&mut vis, Visibility::Hidden);
         }
@@ -535,7 +577,6 @@ pub fn update_rings(
         }
     }
     // 悬停优先用本地拾取结果（无宿主往返延迟），回退到视图下发值。
-    let hover_target = local_hover.0.or(interaction.hover);
     let hover_pos = hover_target.map(|h| {
         let c = hexmap::axial_to_world(h);
         let y = surface_y(h);
@@ -572,6 +613,9 @@ pub fn draw_gizmos(
     };
     let view = &frame.view;
     let interaction = &view.interaction;
+    if view.ghosts.is_empty() && (!interaction.ranger_mode || interaction.ranger_first.is_none()) {
+        return;
+    }
     let map = &view.map;
     // 悬停格描边由 HoverHexOutline 网格绘制；Gizmos 线在部分视角会留下白色小线段。
     // 敌方最后已知位置（幽灵）

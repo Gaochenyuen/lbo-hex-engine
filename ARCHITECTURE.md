@@ -1,124 +1,192 @@
-# LBO Rust 后端架构
+# LBO Hex Engine 架构
 
-LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设施与宿主；
-游戏规则、内容、UI 组合和 AI 策略在 `spearhead-regiments` 内容仓库的 Luau 脚本中。
+LBO = **L**uau + **B**evy + **O**perators。
 
-## 1. 仓库边界
+`lbo-hex-engine` 是面向六角格、回合制、战争迷雾类策略游戏的通用运行时与
+后端库。它不包含任何具体游戏规则、关卡、兵种或美术内容；这些全部由游戏内容
+仓库提供。
+
+## 1. 意图
+
+目标不是给某一款游戏写一个专用引擎，而是提供一个稳定的“**内容驱动的策略游戏
+运行时**”：
+
+- 一套 Rust 后端库，可被多个游戏复用；
+- 一个 `lbo` 可执行文件，可按不同内容仓库的 `game.json` 加载不同游戏；
+- 游戏逻辑、规则、内容、UI 组合、AI 策略全部在 Luau；
+- 美术、地图、单位数据全部在内容仓库的 assets 中；
+- 玩家侧启动不依赖 Python、cargo 或脚本解释器；
+- 需要新引擎能力时才重新编译，普通内容/模式/关卡不需要。
+
+## 2. 仓库边界
 
 ```
-┌──────────────── spearhead-regiments（内容仓库） ────────────────┐
-│ game.json      入口/资源/窗口/启动/模型包/ABI                   │
-│ game/**.luau   规则/内容/UI/AI                                  │
-│ assets/ maps/ units/  美术与内容数据                            │
-│ starter        极小启动器（读 game.json，硬编码 lbo 路径）     │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │ --game/--data/--assets
-┌──────────────────────────────▼──────────────────────────────────┐
-│ spearhead-regiments-engine（本仓库）                            │
-│  lbo (host)                                                     │
-│   ├── Luau VM  ←→  hexfield-render (Bevy 3D + 声明式 UI)        │
-│   └── ops.*    ←→  hexfield-ops  (几何/寻路/LOS/视野/搜索/RNG)   │
-└─────────────────────────────────────────────────────────────────┘
+┌──────────────── 游戏内容仓库（多个） ────────────────┐
+│ game.json       清单：入口/资源/窗口/启动/模型包/ABI  │
+│ game/**.luau    规则、内容、UI、AI                    │
+│ assets/ maps/ units/  美术与内容数据                  │
+│ starter         极小启动器（生成物，不提交）          │
+└──────────────────────────┬───────────────────────────┘
+                           │ --data <内容根>
+┌──────────────────────────▼───────────────────────────┐
+│ lbo-hex-engine（本仓库）                              │
+│  lbo                                                  │
+│   ├── Luau VM  ←→  hexfield-render（Bevy 3D + UI）    │
+│   └── ops.*    ←→  hexfield-ops（几何/寻路/LOS/RNG）  │
+└───────────────────────────────────────────────────────┘
 ```
 
-- **内容仓库**是可替换的数据与脚本层；`lbo` 不把 Luau/美术嵌入二进制。
-- **本仓库**是通用后端：`hexfield-ops`/`hexfield-render` 不依赖任何具体游戏规则，
-  宿主 `lbo-host` 负责把两者接到 Luau。
-- 两边通过 `--game`、`--assets`、`--data` 或 `LBO_DATA_ROOT` 关联，没有隐式相对路径；
-  `lbo` 自身负责内容定位与内容根绝对路径。
+- **版本控制边界**：本仓库不含具体游戏的 assets、Luau 脚本或关卡。
+- **运行时边界**：`lbo` 通过显式 `--data` 或 `LBO_DATA_ROOT` 读取内容根，
+  不根据自身位置自动猜测游戏。
+- **玩家入口**：`lbo` 生成一个极小的 `starter`；starter 读取所在游戏目录的
+  `game.json`，用生成时硬编码的 lbo 路径启动游戏。
 
-## 2. 协作协议
+## 3. 组件
 
-### 2.1 状态归属
+| 组件 | crate/文件 | 职责 |
+|---|---|---|
+| 通用算子 | `hexfield/ops` | 六角几何、网格、批量寻路、LOS、视野、搜索、确定性 RNG |
+| 渲染/UI 引擎 | `hexfield/render` | Bevy 六角世界、地形/模型/特效/兵牌、声明式 UI |
+| 宿主 | `host` | Luau VM、`ops` 绑定、帧循环、窗口/无头模式、`lbo` CLI |
+| 清单 | `host/src/game.rs` | `game.json`、host ABI、入口/assets/模型包路径 |
+| 模型包 | `host/src/model_pack.rs` | 运行时 HVM 静态模型加载 |
+| starter | `host/src/starter.rs` | 生成平台极小的启动器 |
+| 构建 | `build.py` | OS/架构/显示会话/工具链感知的构建 |
+| 算子差分 | `tests/oracle` | 与参考实现逐位对比（独立 crate） |
 
-- 游戏状态的唯一权威在 Luau（普通 table），字段结构与旧版 `GameSnapshot` JSON 一致，
-  便于存档/回放兼容与逐字段差分。
-- 引擎与算子无状态；引擎只保存呈现缓存（实体、动画插值、模型缓存）。
-- 宿主仅在脚本 `revision` 变化时拉取新的 `WorldView`/`UiTree`；空闲帧不进入脚本。
+## 4. `game.json`
 
-### 2.2 `WorldView` / `UiTree`
+每个内容仓库在根目录提供 `game.json`。字段：
 
-- `WorldView`：地形网格（类型/高程/障碍）、物件（模型键+变换+队色+徽章）、
-  迷雾掩码、高亮、特效事件、相机指令。语义与旧版渲染器读取的视觉字段一一对应。
-- `UiTree`：flexbox 容器/文本/按钮/图片/进度条的声明式树；主题来自内容仓库
-  `assets/style.json` 与字体。
-- 输入：引擎把鼠标/键盘/滚轮/屏幕→六角格拾取打包为事件；UI 动作以
-  `{id, kind, payload}` 回传，动作词汇由游戏脚本定义。
-
-### 2.3 算子边界
-
-- 算子输入输出是紧凑数值数组（q/r、代价、高程、障碍标志），不是全量状态 JSON。
-- 几何/寻路/LOS/视野/搜索/RNG 循环在 Rust；Luau 只做策略组合与规则判定。
-- AI 每回合一次：Luau 生成候选 → 批量算子计算可达/威胁/LOS → Luau 筛选/beam
-  组合 → 输出行动序列。
-
-### 2.4 确定性
-
-- RNG 由 `hexfield-ops` 提供（ChaCha12，种子化、跨平台一致）；Luau 不使用
-  `math.random`。
-- 状态序列化键序固定；遍历使用数组或显式排序键。
-- 回放 = 初始场景 + 输入事件序列；与旧版语义一致。
-
-## 3. 模块
-
-### `hexfield/ops`
-
-- `hex`：轴向坐标、距离、邻接、偏移/轴向转换、标签。
-- `grid`：行优先稠密网格、地形标志、成本、桥梁、区域选取。
-- `path`：通行判定、可达域、Dijkstra/A*、`plan_move`。
-- `los`/`vision`：整数几何视线、遮挡、观察者距离、视野合并。
-- `batch`：宿主每回合批量调用（可达、路径、LOS、视野）。
-- `rng`：ChaCha12 确定性随机数。
-- `search`：beam 选择、影响图等通用骨架。
-
-### `hexfield/render`
-
-- `view`/`app`/`world`：Bevy 0.16 场景、地形/建筑/HVM 模型、迷雾、标记、特效、
-  支援演出、小地图。
-- `ui`/`ui/templates`：声明式 UI 实例化、主题、按钮/文本居中、输入与光标。
-- `headless`/`examples`：无窗口离屏渲染与截图（测试/画廊）。
-- feature `military-models`：内置程序化军事模型包；其他游戏可关闭并注册自己的模型。
-- feature `wayland`：Linux 原生 Wayland（`wayland-dlopen`），由 `build.py` 按需开启。
-
-### `host`
-
-- `main.rs`：`starter` / `run` / `headless` / `shot` / `shortcut` 模式；默认生成
-  starter，不自动查找 game.json；Linux 后端选择与 Wayland→X11 回退。
-- `starter.rs`：生成平台极小启动器（Linux `sh` / macOS `.command` / Windows `.cmd`），
-  硬编码生成时 lbo 的绝对路径。
-- `game.rs`：`game.json` 清单、host ABI、内容根/入口/模型包路径。
-- `model_pack.rs`：运行时 HVM 模型包加载（`models.kind=hvm`）。
-- `lua.rs`：Luau VM、模块加载、宿主 API（日志、数据文件、JSON）。
-- `bind.rs`：`ops.*` 批量算子绑定。
-- `window.rs`：Bevy ↔ Luau 帧循环、输入/UI 动作、视图/UI revision 缓存。
-
-### `tests/oracle`
-
-独立 crate（workspace 已 exclude），path 依赖旧参考仓库的 content/rules，
-对 `hexfield-ops` 做逐位差分。运行：
-
-```bash
-cd tests/oracle && cargo run --release
+```json
+{
+  "format": "lbo-game",
+  "version": 1,
+  "host_abi": 1,
+  "id": "my-game",
+  "name": "My Game",
+  "window_title": "My Game",
+  "shortcut_name": "My Game",
+  "entry": "game/main.luau",
+  "assets": "assets",
+  "window_width": 1600,
+  "window_height": 900,
+  "start": { "op": "menu", "seed": 42, "ai": "v1" },
+  "models": { "kind": "none" },
+  "screenshot": { "module": "shot_view", "op": "menu" }
+}
 ```
 
-## 4. 构建与平台
+- `entry`：相对内容根的 Luau 入口；模块根为入口文件所在目录。
+- `assets`：相对内容根的资产目录，Bevy AssetServer 以此为基础路径。
+- `start`：默认启动参数；命令行 `--start/--seed/--ai` 可覆盖。
+- `models.kind`：`builtin`、`hvm`、`none`。
+- `host_abi`：高于当前 `HOST_ABI` 时拒绝启动。
+- `screenshot`：`lbo shot` 的默认模块/op/尺寸。
 
-`build.py` 是唯一编译入口：
+缺省 `game.json` 时兼容旧布局 `game/main.luau` + `assets/`，用于迁移。
 
-- 探测 OS/架构/session/toolchain；
-- Linux Wayland 会话启用 `wayland` 特性，X11 会话构建 X11 后端；
-- Windows/macOS 使用原生后端；
-- 输出 `target/<profile>/lbo`，可 `--out` 复制到任意路径；
-- 一个 `lbo` 通过不同内容根的 `game.json` 服务多个游戏；
-- 不启动游戏、不读写存档。starter 负责读取游戏目录清单，lbo 按显式 `--data`
-  运行；不再自动查找内容根。
+## 5. Luau 宿主 ABI
 
-直接 `cargo build` 仍可用于开发，但不会自动加入 Wayland 支持；跨平台交付请用
-`python3 build.py`。
+游戏表（`main.luau` 的返回值）按需实现：
 
-## 5. 一致性验证
+- `init(cfg)`：初始化游戏，返回可选 `{screen, view?, ui?}`；
+- `on_input(events, dt)`：处理输入/UI action；
+- `tick(dt)`：推进动画/计时/AI 播放；
+- `get_view(cached_scene)`：返回 `WorldView`；
+- `get_ui()`：返回 `UiTree`；
+- `revision()` / `ui_revision()`：版本号，宿主据此按需拉取；
+- `command(op, args)`：命令入口（无头测试/工具）；
+- `snapshot()`：状态快照（可选）；
+- `ui_validate()`：UI 反序列化自检（可选）。
 
-1. **规则差分**：内容仓库 `tests/` 用同一场景/输入序列驱动旧版 rules cdylib
-   与新 Luau 规则，逐回合比较规范化 `GameSnapshot`。
-2. **算子差分**：`tests/oracle` 对寻路/LOS/视野/RNG 逐例对拍。
-3. **视觉差分**：同一 `WorldView` 的新旧渲染器离屏截图对比。
+宿主向脚本提供：
+
+- `host.game` / `host.config`：当前 `game.json` 的完整配置；
+- `host.host_abi`：宿主 ABI 版本；
+- `host.data_root`：内容根；
+- `host.read_file` / `write_file` / `list_dir` / `json_encode` / `json_decode`；
+- `host.log`；
+- `ops.*` 批量算子绑定。
+
+`screen` 目前映射到引擎的 `MainMenu` / `InGame` 两个状态；需要第三个顶层状态
+时应扩展引擎，而不是把状态逻辑塞进 Rust。
+
+## 6. `WorldView` / `UiTree`
+
+### WorldView
+
+游戏脚本每帧按需输出：
+
+- 地形：列/行、类型、高程、障碍、森林、建筑、水域、道路；
+- 单位：模型键、阵营、坐标、朝向、血量、动画/姿态；
+- 迷雾、高亮、路径、据点、特效事件、相机指令。
+
+引擎只按字符串键和数值解释，不知道兵种与规则。
+
+### UiTree
+
+声明式 flexbox 树：
+
+- `node` / `text` / `button` / `image` / `progress` / `scroll` / `minimap`
+- 模板库、主题（`assets/style.json`）、字体；
+- UI action `{id, kind, payload}` 回传给 Luau。
+
+PNG 等图片通过 `kind = "image"` + `image = "相对 assets 的路径"` 在运行时加载，
+不需要重新编译。
+
+## 7. 模型包
+
+模型注册表是字符串键 → 模型构建器/静态模板。
+
+- `builtin`：编译期内置的通用模型包（可按构建特性关闭）；
+- `hvm`：运行时静态 HVM 车体/炮塔网格包，由 `game.json` 的
+  `models.dir` + `models.bindings` 指定；
+- `none`：使用占位/自定义模型键。
+
+新增 HVM 静态模型不需要重新编译；新增程序化 Rust 模型、步兵动画、运行时旋翼、
+新模型格式或新徽章逻辑需要扩展引擎并重新构建 `lbo`。
+
+## 8. 启动器与发行
+
+- `lbo` 是完整运行时，必须显式拿到内容根（`--data` / `LBO_DATA_ROOT`）。
+- 无参数运行 `lbo` 只生成 `starter`，不读取 `game.json`。
+- starter 平台相关：
+  - Linux：`starter`（POSIX sh）
+  - macOS：`starter.command`
+  - Windows：`starter.cmd`
+- starter 读取自身目录的 `game.json`，硬编码生成时 lbo 的绝对路径，并追加
+  `--data <自身目录>`。
+- 同一台机器可以只保留一份 lbo，把多个 starter 复制到多个游戏目录。
+- lbo 移动位置后需要重新生成 starter。
+
+## 9. 构建
+
+`build.py` 识别：
+
+- OS、CPU、Rust host triple；
+- Linux 显示会话（Wayland/X11）；
+- 本机 C 链接器、MSVC/GNU 工具链；
+- 可选 `--target` 交叉编译。
+
+Linux Wayland 会话启用 `wayland` 特性；X11 会话构建 X11 后端。Windows/macOS
+使用系统原生窗口后端。`build.py` 是唯一推荐编译入口。
+
+## 10. 确定性与测试
+
+- RNG 由 `hexfield-ops` 提供（ChaCha12，种子化、跨平台一致）；
+- 状态序列化键序固定；
+- 算子差分测试在 `tests/oracle`；
+- 渲染/UI 单元测试在 `hexfield/render`；
+- 内容层的规则/UI/菜单/新手流程测试在各自内容仓库。
+
+## 11. 边界
+
+- 一个 lbo 服务多个游戏的前提是它们共享同一 host ABI 与 `WorldView`/`UiTree`
+  协议。
+- 新模式若只是在 Luau 中复用现有屏幕/控件/输入，不需要重新编译。
+- 新顶层 AppState、新控件、新输入事件、新资源格式、新 Rust 模型能力，需要扩展
+  引擎并重新构建 lbo。
+- 目前 ABI 版本通过 `game.json` 的 `host_abi` 校验，但尚未在启动时逐项验证
+  必需函数是否存在。

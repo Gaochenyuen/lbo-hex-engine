@@ -2,7 +2,7 @@
 name = "lbo-host"
 version = "0.1.0"
 edition = "2021"
-description = "Spearhead Regiments LBO host: embeds Luau game scripts, wires hexfield-render engine and hexfield-ops operators."
+description = "LBO Hex Engine host: embeds Luau game scripts, wires hexfield-render and hexfield-ops, produces lbo."
 
 [features]
 # 宿主按游戏需要组合引擎能力；build.py 会在 Linux Wayland 会话下追加 wayland。

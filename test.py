@@ -11,8 +11,8 @@
   python3 test.py -p hexfield-render --lib -- --nocapture
   LBO_CONTENT_ROOT=/path/to/content python3 test.py
 
-内容仓库定位顺序：`--content` > `LBO_CONTENT_ROOT` > 并列的
-`spearhead-regiments` > 当前目录（若自身含 assets）。
+内容仓库定位顺序：`--content` > `LBO_CONTENT_ROOT` > 当前目录 >
+engine 的并列目录（第一个含 assets/style.json + game/ 的目录）。
 """
 from __future__ import annotations
 
@@ -46,14 +46,19 @@ def find_content(explicit: str | None) -> Path | None:
     env = os.environ.get("LBO_CONTENT_ROOT", "").strip()
     if env:
         candidates.append(Path(env).expanduser())
-    candidates += [
-        ROOT.parent / "spearhead-regiments",
-        Path.cwd(),
-    ]
+    candidates.append(Path.cwd())
     for candidate in candidates:
         resolved = candidate.resolve()
         if looks_like_content(resolved):
             return resolved
+    # 不绑定具体游戏仓库名：扫描 engine 的并列目录，找第一个内容仓库。
+    try:
+        entries = ROOT.parent.iterdir()
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.is_dir() and looks_like_content(entry):
+            return entry.resolve()
     return None
 
 
@@ -70,8 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     if content is None:
         print(
             "错误：找不到内容仓库（需要含 assets/style.json 与 game/）。\n"
-            "请用 --content / LBO_CONTENT_ROOT 指定，或把内容仓库放在 "
-            f"{ROOT.parent / 'spearhead-regiments'}。",
+            "请用 --content / LBO_CONTENT_ROOT 指定，或把内容仓库放在 engine "
+            f"的并列目录（例如 {ROOT.parent / 'my-game'}）。",
             file=sys.stderr,
         )
         return 2

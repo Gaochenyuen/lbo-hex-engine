@@ -1,178 +1,288 @@
-# hexfield / LBO — Rust 后端
+# LBO Hex Engine
 
-LBO（Luau + Bevy + Operators）通用运行时与 Rust 后端。同一个 `lbo` 二进制可按
-各内容仓库的 `game.json` 服务多个不同游戏；《Spearhead Regiments》是第一个内容包。
+LBO = **L**uau + **B**evy + **O**perators。
 
-| 部分 | crate | 职责 |
+一个面向六角格、回合制、战争迷雾策略游戏的内容驱动引擎：Rust 提供算子、3D
+渲染、声明式 UI 和 Luau 宿主；具体游戏规则、内容、界面和 AI 全部由内容仓库的
+Luau 与 assets 提供。
+
+同一个 `lbo` 可执行文件可以按不同 `game.json` 服务多个游戏，不需要为每个游戏
+重新编译 Rust。仓库本身不包含任何具体游戏的关卡、兵种或美术。
+
+## 包含什么
+
+| 部分 | 位置 | 说明 |
 |---|---|---|
-| 通用算子库 | `hexfield/ops` | 六角几何、批量寻路、LOS、视野、搜索、确定性 RNG；无游戏内容 |
-| 通用渲染引擎 | `hexfield/render` | Bevy 0.16 六角世界、模型/地形/特效/兵牌、声明式 UI；只消费 `WorldView`/`UiTree` |
-| 游戏宿主 | `host` | 嵌入 Luau VM、读取 `game.json`、桥接引擎与算子，产出 `lbo` |
-| 差分 oracle | `tests/oracle` | 算子内核与旧参考实现逐位对拍（独立 crate，workspace 已 exclude） |
+| 通用算子库 | `hexfield/ops` | 六角几何、批量寻路、LOS、视野、搜索、确定性 RNG |
+| 渲染/UI 引擎 | `hexfield/render` | Bevy 3D 六角世界、模型、特效、兵牌、声明式 UI |
+| 宿主 | `host` | Luau VM、`ops` 绑定、窗口/无头模式、`lbo` CLI |
+| 构建 | `build.py` | 系统/会话/工具链感知的构建 |
+| 测试 | `test.py` | 自动定位内容仓库 assets 的测试入口 |
 
-**本仓库不含美术/地图/单位/Luau 内容。** 每个游戏内容仓库有自己的
-`game.json`（入口、assets、窗口/快捷方式名、启动默认值、模型包、host ABI）。
-`lbo` 通过 `--data` / `LBO_DATA_ROOT` 显式指定内容根，**不再自动查找 game.json**；
-玩家侧用生成的极小 `starter` 读取游戏目录清单并启动同一份 lbo。
+## 环境要求
 
-### 多游戏清单
+- Python 3.9+（仅构建/测试脚本使用，不是游戏运行依赖）
+- Rust 工具链（rustup）
+- C 链接器
+  - Linux：`cc`/`gcc`/`clang`，运行需要 Vulkan/OpenGL 驱动
+  - Windows：MSVC + Visual Studio Build Tools，或 GNU 工具链
+  - macOS：Xcode Command Line Tools
+
+## 构建
+
+```bash
+python3 build.py                 # release，产物 target/release/lbo
+python3 build.py --debug         # debug
+python3 build.py --out ~/bin/lbo # 复制到指定路径
+python3 build.py --json          # 机器可读结果
+python3 build.py --dry-run       # 只打印构建命令
+```
+
+`build.py` 会识别 OS、架构、Linux Wayland/X11 会话和本机工具链。Linux 上：
+
+- X11 会话构建 X11 后端；
+- Wayland 会话额外启用 `wayland` 特性，并保留 X11 回退；
+- 没有显示环境时默认构建 X11 后端。
+
+Windows/macOS 使用系统原生窗口后端。日常构建请用 `build.py`，不要依赖直接
+`cargo build` 的平台特性差异。
+
+## 开发一个游戏
+
+一个最小内容仓库：
+
+```text
+my-game/
+  game.json
+  game/
+    main.luau
+  assets/
+    style.json
+```
+
+### `game.json`
 
 ```json
 {
   "format": "lbo-game",
+  "version": 1,
   "host_abi": 1,
   "id": "my-game",
   "name": "My Game",
-  "entry": "scripts/main.luau",
+  "window_title": "My Game",
+  "shortcut_name": "My Game",
+  "entry": "game/main.luau",
   "assets": "assets",
-  "start": { "op": "menu", "seed": 1, "ai": "v1" },
-  "models": {
-    "kind": "hvm",
-    "dir": "assets/models",
-    "bindings": { "Tank": { "0": "tank.hvm" } }
-  }
+  "window_width": 1600,
+  "window_height": 900,
+  "start": { "op": "menu", "seed": 42, "ai": "v1" },
+  "models": { "kind": "none" }
 }
 ```
 
-Luau 侧通过 `host.game` 读取清单，通过 `host.host_abi` 检查 ABI；宿主负责
-`init/on_input/tick/get_view/get_ui/revision/ui_revision` 这些通用入口。
-`models.kind` 支持 `builtin`（内置军事模型包）、`hvm`（运行时 HVM 静态网格包）
-和 `none`。新增完全不同形态的 Rust 能力时，仍需要扩展 engine 并重新构建 `lbo`。
+常用字段：
 
-## 构建
+| 字段 | 作用 |
+|---|---|
+| `entry` | Luau 入口，模块根为它所在目录 |
+| `assets` | 资产目录 |
+| `window_title` / `shortcut_name` | 窗口与快捷方式名称 |
+| `start` | 默认启动参数，可被命令行覆盖 |
+| `models.kind` | `none` / `builtin` / `hvm` |
+| `host_abi` | 宿主 ABI 版本 |
+| `screenshot` | `lbo shot` 的默认模块/op/尺寸 |
 
-需要 Python 3.9+、Rust 工具链（rustup）和本机 C 链接器：
+完整字段见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-- **Linux**：`cc`/`gcc`/`clang`；运行需要 Vulkan/OpenGL 驱动。Wayland
-  使用 winit 的 `wayland-dlopen`，构建期不需要 `libwayland-dev`。
-- **Windows**：Rust MSVC 工具链 + Visual Studio Build Tools（或 GNU 工具链 + gcc）。
-- **macOS**：Xcode Command Line Tools（`xcode-select --install`）。
+### Luau 入口
 
-```bash
-python3 build.py                 # release，产物 target/release/lbo
-python3 build.py --debug         # dev，产物 target/debug/lbo
-python3 build.py --out ~/bin/lbo # 构建后复制到指定文件或目录
-python3 build.py --json          # 适合脚本读取的构建结果
-python3 build.py --dry-run       # 只探测并打印 cargo 命令
+`game/main.luau` 返回一个游戏表。按需实现：
+
+```lua
+local game = {}
+
+function game.init(cfg)
+    return { screen = "menu" }
+end
+
+function game.on_input(events, dt)
+    -- 处理点击/按键/UI action
+end
+
+function game.tick(dt)
+    -- 推进动画、计时器、AI 播放
+end
+
+function game.get_view(cached_scene)
+    return {
+        revision = revision,
+        scene_revision = scene_revision,
+        map = { cols = 0, rows = 0 },
+        sides = {},
+        units = {},
+    }
+end
+
+function game.get_ui()
+    return { root = { id = "root", kind = "node", children = {} } }
+end
+
+function game.revision() return revision end
+function game.ui_revision() return ui_revision end
+function game.command(op, args) return {} end
+function game.snapshot() return {} end
+
+return game
 ```
 
-`build.py` 会辨认：
+脚本可读取：
 
-1. 当前操作系统、CPU 架构和 Rust host triple；
-2. Linux 的显示会话类型（`XDG_SESSION_TYPE` / `WAYLAND_DISPLAY` / `DISPLAY`）；
-3. 本机 cargo/rustc/链接器与 MSVC/GNU 工具链情况；
-4. 目标平台（`--target` 交叉编译时按三元组而不是当前会话选择特性）。
+```lua
+host.game.id
+host.game.name
+host.game.start
+host.host_abi
+host.data_root
+host.read_file / host.write_file / host.list_dir
+host.json_encode / host.json_decode
+ops.*
+```
 
-Linux 上：
+`WorldView`、`UiTree`、输入事件和 UI action 的协议见
+[ARCHITECTURE.md](ARCHITECTURE.md) 与 `hexfield/render` 源码。
 
-- **X11 会话**：构建 X11 后端（Bevy 的 x11 特性）。
-- **Wayland 会话**：额外启用 `wayland` 特性（`--features wayland`），
-  同时保留 X11 作为回退。
-- `--backend x11` 强制不编译 Wayland；`--backend both` / `wayland`
-  显式编译 Wayland；`--backend native` 在 Linux 等同 X11。
-- 没有显示会话（SSH/tty）时默认构建 X11 后端，仍可在有显示的机器上运行。
+### 运行
 
-Windows/macOS 使用系统原生窗口后端，不涉及 X11/Wayland 特性。
-
-### 为什么 Wayland 不放在默认特性里
-
-`wayland` 特性依赖 Linux 专用的可选 `winit` 依赖。把它放进默认特性会让
-Windows/macOS 的默认 `cargo build` 失败；因此它由 `build.py` 按会话显式开启。
-直接运行 `cargo build --release` 得到的是 X11-only 版本，仍可通过 Xwayland 运行。
-日常构建请用 `python3 build.py`。
-
-## 运行
-
-`lbo` 是完整运行时，但**不再自动查找 game.json**。默认行为是生成极小的
-`starter`，由 starter 读取游戏目录的 `game.json` 并启动硬编码路径的 lbo。
+开发时直接用 lbo，显式指定内容根：
 
 ```bash
-# 构建
-python3 build.py                 # target/release/lbo
+./target/release/lbo run --data /path/to/my-game
+./target/release/lbo headless --data /path/to/my-game
+./target/release/lbo --data /path/to/my-game --start new_game --seed 7
+```
 
-# 生成 starter（当前目录）
-./target/release/lbo
+`lbo` **不会自动查找**游戏目录。
 
-# 或指定输出目录
-./target/release/lbo starter --out /path/to/game
+### 生成 starter
 
-# 把 starter 复制到游戏目录后运行
-cd /path/to/game
+面向玩家/发行时，用极小的 starter 代替把 lbo 放进游戏目录：
+
+```bash
+./target/release/lbo starter --out /path/to/my-game
+cd /path/to/my-game
 ./starter
 ```
 
-starter 文件名按平台：
+starter 文件名：
 
 - Linux：`starter`
 - macOS：`starter.command`
 - Windows：`starter.cmd`
 
-starter 内部硬编码**生成时 lbo 的绝对路径**，并把自身收到的参数透传给 lbo：
+starter 会读取所在目录的 `game.json`，使用生成时硬编码的 lbo 绝对路径启动
+游戏，并把自身的参数透传给 lbo。
+
+lbo 移动位置后，需要重新生成 starter。
+
+### 图片/关卡插画
+
+UI 树支持 PNG 图片：
+
+```lua
+{
+    kind = "image",
+    image = "themes/level-01.png",
+    style = {
+        position_type = "absolute",
+        left = 0,
+        top = 0,
+        width = "100%",
+        height = "100%",
+    },
+}
+```
+
+把文件放到 `assets/themes/level-01.png` 即可，路径相对 `game.json` 的 `assets`
+目录。新增 PNG 不需要重新编译 lbo。
+
+当前图片按 `style.width/height` 拉伸；需要等比裁切/留白时，需要扩展渲染引擎。
+
+### 模型包
+
+`models.kind`：
+
+- `none`：使用占位模型或自定义模型键；
+- `builtin`：使用编译进 lbo 的通用内置模型包；
+- `hvm`：运行时加载内容仓库的 HVM 静态网格。
+
+HVM 示例：
+
+```json
+{
+  "models": {
+    "kind": "hvm",
+    "dir": "assets/models",
+    "bindings": {
+      "Tank": { "0": "tank.hvm" },
+      "Truck": { "1": "truck.hvm" }
+    }
+  }
+}
+```
+
+HVM 目前支持静态车体/炮塔；程序化模型、步兵动画、旋翼、新格式需要扩展引擎并
+重新构建 lbo。
+
+## 发行
+
+推荐布局：
 
 ```text
-<lbo 绝对路径> <参数...> --data <starter 所在目录>
+my-game/
+  starter             # 极小，可复制到其他游戏目录
+  game.json
+  game/
+  assets/
 ```
 
-因此同一台机器上，可以只保留一份 lbo，把多个游戏目录各放一个 starter。
-
-开发时直接运行 lbo 需要显式 `--data`：
-
-```bash
-./target/release/lbo run --data ../spearhead-regiments
-./target/release/lbo --data ../spearhead-regiments --start new_deploy --seed 7
-./target/release/lbo headless --data ../spearhead-regiments
-./target/release/lbo shortcut --data ../spearhead-regiments --out ~/Desktop
-```
-
-`--data` / `LBO_DATA_ROOT` / 显式 `--game`、`--assets` 是唯一的内容根来源；
-不会根据可执行文件位置或当前目录自动推断。
-
-`lbo shortcut` 按系统生成 `.desktop` / `.lnk` / `.app`，内部保存 `lbo` 的绝对
-路径和内容根工作目录；快捷方式可以移动到任意目录，不依赖 Python。
+同一台机器可以只保留一份 lbo，把多个 starter 复制到多个游戏目录。目标机需要
+与 lbo 同 OS/架构的二进制和可用的图形驱动，不需要 Python/Rust。
 
 ## 测试
 
 ```bash
 python3 test.py                  # 自动定位内容仓库 assets，跑算子 + 渲染测试
-python3 test.py -p hexfield-ops  # 只跑算子测试
-python3 test.py -p hexfield-render --lib -- --nocapture
+python3 test.py -p hexfield-ops  # 只跑算子
+python3 test.py -p hexfield-render --lib
 ```
 
-渲染器的模型/地形/UI 测试要读内容仓库的美术资产，`test.py` 会自动设置
-`HEXFIELD_ASSETS`；内容仓库不在默认并列位置时用 `--content` 或
-`LBO_CONTENT_ROOT` 指定。直接 `cargo test` 时需要自行设置
-`HEXFIELD_ASSETS=/path/to/content/assets`，否则视觉测试会因为缺少资产而失败。
+渲染测试需要内容仓库的 assets；`test.py` 会自动查找并列的内容仓库并设置
+`HEXFIELD_ASSETS`。也可用 `--content DIR` 或 `LBO_CONTENT_ROOT` 指定。
+
+算子差分：
 
 ```bash
-cargo build --release -p lbo-host
-
-# 算子差分（需要旧的只读 oracle 仓库）
 cd tests/oracle
 cargo run --release
 ```
 
-内容层的 Luau 自检、主菜单/教程无头流程、与旧版规则对拍都在内容仓库的
-`tests/` 中执行；它们通过 `LBO_BIN` 指向本仓库构建出的 `lbo`。
-
 ## 目录
 
-```
-build.py             系统/会话感知构建器（唯一编译入口）
-host/                Luau 宿主 + 原生启动器（lbo）
-test.py              测试入口（自动指向内容仓库 assets）
+```text
+build.py             系统/会话感知构建器
+test.py              测试入口
 Cargo.toml           workspace
 hexfield/ops/        通用算子库
-hexfield/render/     通用 Bevy 渲染引擎
+hexfield/render/     通用 Bevy 渲染/UI 引擎
+host/                Luau 宿主、lbo CLI、starter 生成
 tests/oracle/        算子差分 crate
 target/              cargo 产物（git 忽略）
 ```
 
-## 相关仓库
+## 边界
 
-- `spearhead-regiments`：美术资产、地图、单位数据、Luau 规则/UI/AI、差分测试，
-  发行时放入 `lbo`。
-- `spearhead-regiments-codex`：旧版参考实现，只读 oracle。
-
-## License
-
-见 [LICENSE](LICENSE)。
+- 同一个 lbo 服务多个游戏的前提是遵守相同的 host ABI 与 `WorldView`/`UiTree`
+  协议。
+- 新游戏模式如果只是 Luau 状态机、复用已有屏幕/控件/输入，不需要重新编译。
+- 新顶层 AppState、新控件、新输入、新资源格式、新 Rust 模型能力，需要扩展引擎
+  并重新构建 lbo。

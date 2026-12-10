@@ -15,6 +15,7 @@ mod bind;
 mod game;
 mod lua;
 mod model_pack;
+mod starter;
 mod window;
 
 use std::io::{BufRead, Write};
@@ -34,7 +35,23 @@ fn main() {
     }
 
     let mode = detect_mode(&args);
-    let root = resolve_data_root(&args);
+    if mode == "starter" {
+        generate_starter(&args);
+        return;
+    }
+    let root = match resolve_data_root(&args) {
+        Some(root) => root,
+        None => {
+            eprintln!(
+                "lbo 不再自动查找 game.json。\n\
+                 请用 starter 启动游戏，或显式指定 --data DIR：\n\
+                   ./starter\n\
+                   ./lbo --data /path/to/game\n\
+                   生成 starter：./lbo"
+            );
+            std::process::exit(2);
+        }
+    };
     std::env::set_var("LBO_DATA_ROOT", &root);
     let manifest = match game::GameManifest::load(&root) {
         Ok(manifest) => manifest,
@@ -84,30 +101,34 @@ fn main() {
     }
 }
 
-/// 第一个参数是已知模式时使用它；否则默认 run（允许 `lbo --data DIR`）。
+/// 无参数时生成 starter；显式模式仍可运行/测试。
 fn detect_mode(args: &[String]) -> &str {
+    if args.is_empty() {
+        return "starter";
+    }
     match args.first().map(String::as_str) {
+        Some("starter") => "starter",
         Some("run") => "run",
         Some("headless") => "headless",
         Some("shot") => "shot",
         Some("shortcut") => "shortcut",
-        Some(other) if !other.starts_with('-') => {
+        Some(other) if other.starts_with('-') => "run",
+        Some(other) => {
             eprintln!("未知模式 {other}；用 --help 查看用法。");
             std::process::exit(2);
         }
-        _ => "run",
+        None => "starter",
     }
 }
 
-/// 数据根：--data > LBO_DATA_ROOT > --game/--assets 的父目录 >
-/// 可执行文件所在目录及祖先 > 当前目录及祖先。
-fn resolve_data_root(args: &[String]) -> PathBuf {
+/// 数据根只接受显式指定；不再从 lbo 所在目录或当前目录自动查找。
+fn resolve_data_root(args: &[String]) -> Option<PathBuf> {
     if let Some(p) = arg_value(args, "--data") {
-        return absolutize(PathBuf::from(p));
+        return Some(absolutize(PathBuf::from(p)));
     }
     if let Ok(p) = std::env::var("LBO_DATA_ROOT") {
         if !p.is_empty() {
-            return absolutize(PathBuf::from(p));
+            return Some(absolutize(PathBuf::from(p)));
         }
     }
     for key in ["--game", "--assets"] {
@@ -115,7 +136,7 @@ fn resolve_data_root(args: &[String]) -> PathBuf {
             let path = absolutize(PathBuf::from(p));
             if let Some(parent) = path.parent() {
                 if is_content_root(parent) {
-                    return parent.to_path_buf();
+                    return Some(parent.to_path_buf());
                 }
             }
         }
@@ -124,27 +145,11 @@ fn resolve_data_root(args: &[String]) -> PathBuf {
         let path = absolutize(PathBuf::from(p));
         for dir in path.ancestors().skip(1).take(4) {
             if is_content_root(dir) {
-                return dir.to_path_buf();
+                return Some(dir.to_path_buf());
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        // ancestors 的第一个是文件本身；skip(1) 从可执行文件所在目录开始。
-        for dir in exe.ancestors().skip(1).take(8) {
-            if is_content_root(dir) {
-                return dir.to_path_buf();
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for dir in cwd.ancestors().take(8) {
-            if is_content_root(dir) {
-                return dir.to_path_buf();
-            }
-        }
-        return cwd;
-    }
-    PathBuf::from(".")
+    None
 }
 
 fn is_content_root(path: &Path) -> bool {
@@ -167,8 +172,7 @@ fn ensure_content(root: &Path, entry: &Path, assets: &Path) {
         eprintln!(
             "找不到游戏入口脚本：{}\n\
              数据根：{}\n\
-             用法：lbo [run] [--data DIR] [--entry FILE] [--assets DIR]\n\
-             若刚下载：请把 lbo 放到含 game.json 的内容仓库根目录，或设置 LBO_DATA_ROOT。",
+             用法：./starter 或 lbo run --data DIR [--entry FILE] [--assets DIR]",
             entry.display(),
             root.display()
         );
@@ -280,25 +284,50 @@ fn maybe_relaunch_for_backend(mode: &str, args: &[String]) {
 #[cfg(not(target_os = "linux"))]
 fn maybe_relaunch_for_backend(_mode: &str, _args: &[String]) {}
 
+/// 无参数运行 lbo 时生成 starter；不读取 game.json。
+fn generate_starter(args: &[String]) {
+    let out = arg_value(args, "--out")
+        .map(|p| absolutize(PathBuf::from(p)))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    match starter::generate(&out) {
+        Ok(path) => {
+            println!("{}", path.display());
+            eprintln!(
+                "starter 已生成：把它复制到游戏目录，运行它即可启动游戏。\n\
+                 硬编码的 lbo：{}",
+                std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unknown>".into())
+            );
+        }
+        Err(err) => {
+            eprintln!("生成 starter 失败：{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "lbo {version} — LBO 原生启动器\n\
          \n\
          用法：\n\
-           lbo                         启动游戏（窗口模式）\n\
-           lbo run [--data DIR]        显式进入窗口模式\n\
-           lbo headless [--data DIR]   无头 JSON 行协议（测试）\n\
-           lbo shot [--out FILE]       离屏截图\n\
-           lbo shortcut [--out DIR]    生成指向本程序的系统快捷方式\n\
+           lbo                         生成 starter（当前目录）\n\
+           lbo starter [--out DIR]     生成 starter 到指定目录\n\
+           lbo run --data DIR          显式启动游戏（不自动查找 game.json）\n\
+           lbo headless --data DIR     无头 JSON 行协议（测试）\n\
+           lbo shot --data DIR         离屏截图\n\
+           lbo shortcut --data DIR     生成指向本程序的系统快捷方式\n\
          \n\
-         内容根：--data > LBO_DATA_ROOT > 程序所在/当前目录附近的 game.json\n\
+         游戏启动：把 starter 复制到含 game.json 的目录后运行。\n\
+         数据根：默认不查找，必须 --data DIR 或 LBO_DATA_ROOT。\n\
          入口：game.json 的 entry；可用 --entry FILE 覆盖\n\
          窗口后端：--backend auto|x11|wayland|native（也可设 WINIT_UNIX_BACKEND）\n\
          开局参数：--start OP --seed N --ai v2|legacy\n\
          例如：\n\
-           lbo --data /games/spearhead-regiments\n\
-           lbo shortcut --out ~/Desktop\n\
-           lbo --data /games/another-game\n",
+           ./lbo\n\
+           ./starter --start new_deploy --seed 7\n\
+           ./lbo run --data /games/spearhead-regiments\n",
         version = env!("CARGO_PKG_VERSION")
     );
 }

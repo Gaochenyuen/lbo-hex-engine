@@ -12,8 +12,8 @@ LBO（Luau + Bevy + Operators）通用运行时与 Rust 后端。同一个 `lbo`
 
 **本仓库不含美术/地图/单位/Luau 内容。** 每个游戏内容仓库有自己的
 `game.json`（入口、assets、窗口/快捷方式名、启动默认值、模型包、host ABI）。
-`lbo` 通过 `--data` / `LBO_DATA_ROOT` 指定内容根，或自动在可执行文件/当前目录附近
-寻找 `game.json`；不需要为每个游戏编译 Rust。
+`lbo` 通过 `--data` / `LBO_DATA_ROOT` 显式指定内容根，**不再自动查找 game.json**；
+玩家侧用生成的极小 `starter` 读取游戏目录清单并启动同一份 lbo。
 
 ### 多游戏清单
 
@@ -83,30 +83,49 @@ Windows/macOS 的默认 `cargo build` 失败；因此它由 `build.py` 按会话
 
 ## 运行
 
-`lbo` 不只是宿主，也是玩家侧的原生启动器：它会自动寻找附近同时含 `game/` 与
-`assets/` 的内容根，按 Linux 会话选择 Wayland/X11，并在 Wayland 失败时回退 X11。
-不需要 Python、cargo、`run.py` 或其它解释器。
+`lbo` 是完整运行时，但**不再自动查找 game.json**。默认行为是生成极小的
+`starter`，由 starter 读取游戏目录的 `game.json` 并启动硬编码路径的 lbo。
 
 ```bash
-# 构建并直接放到内容仓库根目录（推荐）
-python3 build.py --out ../spearhead-regiments/lbo
+# 构建
+python3 build.py                 # target/release/lbo
 
-cd ../spearhead-regiments
-./lbo                          # 窗口模式，默认进入主菜单
-./lbo --start new_deploy --seed 7
-./lbo --backend x11            # 强制 X11
-./lbo shortcut                 # 生成原生快捷方式（指向 lbo，可移动）
+# 生成 starter（当前目录）
+./target/release/lbo
+
+# 或指定输出目录
+./target/release/lbo starter --out /path/to/game
+
+# 把 starter 复制到游戏目录后运行
+cd /path/to/game
+./starter
 ```
 
-也可以把 `lbo` 放在任意位置，显式指定内容根：
+starter 文件名按平台：
+
+- Linux：`starter`
+- macOS：`starter.command`
+- Windows：`starter.cmd`
+
+starter 内部硬编码**生成时 lbo 的绝对路径**，并把自身收到的参数透传给 lbo：
+
+```text
+<lbo 绝对路径> <参数...> --data <starter 所在目录>
+```
+
+因此同一台机器上，可以只保留一份 lbo，把多个游戏目录各放一个 starter。
+
+开发时直接运行 lbo 需要显式 `--data`：
 
 ```bash
-./target/release/lbo --data ../spearhead-regiments
-# 或 LBO_DATA_ROOT=../spearhead-regiments ./target/release/lbo
+./target/release/lbo run --data ../spearhead-regiments
+./target/release/lbo --data ../spearhead-regiments --start new_deploy --seed 7
+./target/release/lbo headless --data ../spearhead-regiments
+./target/release/lbo shortcut --data ../spearhead-regiments --out ~/Desktop
 ```
 
-`--data` > `LBO_DATA_ROOT` > `--game/--assets` 父目录 > 可执行文件附近 >
-当前目录附近。内容根需要同时含 `game/` 与 `assets/`。
+`--data` / `LBO_DATA_ROOT` / 显式 `--game`、`--assets` 是唯一的内容根来源；
+不会根据可执行文件位置或当前目录自动推断。
 
 `lbo shortcut` 按系统生成 `.desktop` / `.lnk` / `.app`，内部保存 `lbo` 的绝对
 路径和内容根工作目录；快捷方式可以移动到任意目录，不依赖 Python。

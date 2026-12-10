@@ -10,7 +10,7 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 │ game.json      入口/资源/窗口/启动/模型包/ABI                   │
 │ game/**.luau   规则/内容/UI/AI                                  │
 │ assets/ maps/ units/  美术与内容数据                            │
-│ lbo            原生启动器（内容定位/后端选择/快捷方式）         │
+│ starter        极小启动器（读 game.json，硬编码 lbo 路径）     │
 └──────────────────────────────┬──────────────────────────────────┘
                                │ --game/--data/--assets
 ┌──────────────────────────────▼──────────────────────────────────┐
@@ -82,8 +82,10 @@ LBO = **L**uau-**B**evy-**O**perators。本仓库只包含 Rust 侧的基础设�
 
 ### `host`
 
-- `main.rs`：`run` / `headless` / `shot` / `shortcut` 模式，原生启动器，数据根解析，
-  Linux 后端选择与 Wayland→X11 回退。
+- `main.rs`：`starter` / `run` / `headless` / `shot` / `shortcut` 模式；默认生成
+  starter，不自动查找 game.json；Linux 后端选择与 Wayland→X11 回退。
+- `starter.rs`：生成平台极小启动器（Linux `sh` / macOS `.command` / Windows `.cmd`），
+  硬编码生成时 lbo 的绝对路径。
 - `game.rs`：`game.json` 清单、host ABI、内容根/入口/模型包路径。
 - `model_pack.rs`：运行时 HVM 模型包加载（`models.kind=hvm`）。
 - `lua.rs`：Luau VM、模块加载、宿主 API（日志、数据文件、JSON）。
@@ -108,7 +110,8 @@ cd tests/oracle && cargo run --release
 - Windows/macOS 使用原生后端；
 - 输出 `target/<profile>/lbo`，可 `--out` 复制到任意路径；
 - 一个 `lbo` 通过不同内容根的 `game.json` 服务多个游戏；
-- 不启动游戏、不读写存档。启动、清单读取、内容定位和快捷方式由 `lbo` 自身负责。
+- 不启动游戏、不读写存档。starter 负责读取游戏目录清单，lbo 按显式 `--data`
+  运行；不再自动查找内容根。
 
 直接 `cargo build` 仍可用于开发，但不会自动加入 Wayland 支持；跨平台交付请用
 `python3 build.py`。

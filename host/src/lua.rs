@@ -92,7 +92,7 @@ const ARRAY_FIELDS: &[&str] = &[
     "event_log", "battle_events", "killed_hexes", "deployed_platoons", "support_pending",
     "passengers", "kills", "blast", "targets", "killed_units", "damaged_units", "aa_shots",
     "obstacles", "forests", "buildings", "water", "roads", "groups", "cargo", "cells",
-    "path", "accepts", "ai_roles", "effects", "terrain", "enemy_units",
+    "path", "accepts", "ai_roles", "effects", "enemy_units",
     "ai_cells", "player_cells", "player_cols", "ai_cols",
 ];
 /// 值为数组的映射字段（team → Vec）。
@@ -108,6 +108,8 @@ fn fix_at(v: &mut serde_json::Value, path: &str) {
             for (k, val) in m.iter_mut() {
                 let sub = format!("{path}.{k}");
                 let is_array_field = ARRAY_FIELDS.contains(&k.as_str())
+                    // fog.terrain 是 Vec<Hex>；map.terrain 是对象
+                    || (k == "terrain" && path.ends_with(".fog"))
                     // custom.elevations 是 Vec<(c,r,e)>；map.elevations 是对象
                     || (k == "elevations" && path.ends_with(".custom"));
                 if is_array_field {

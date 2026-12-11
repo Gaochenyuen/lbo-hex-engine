@@ -9,6 +9,8 @@ use bevy::render::render_resource::Face;
 #[derive(Resource)]
 pub struct WorldAssets {
     pub(super) terrain_palette: super::buildings::art::TerrainPalette,
+    /// 内容包自定义地块定义（`assets/terrain.json`，可缺省）。
+    pub terrain_defs: std::collections::BTreeMap<String, super::terrain_style::TerrainDef>,
     /// 顶点色 unlit 材质（白天单位、树石建筑；明暗已烘焙进顶点色）。
     pub vertex_material: Handle<StandardMaterial>,
     /// 单位专用顶点色材质（白天）：载具/旋翼都是封闭网格，开启背面剔除可省掉
@@ -212,6 +214,9 @@ impl FromWorld for WorldAssets {
         let root = world.get_resource::<crate::config::AssetRoot>()
             .map(|r| r.0.clone()).unwrap_or_else(|| crate::config::resolve_assets_dir(&None));
         let style = super::buildings::art::Style::load(&root).unwrap_or_else(|e| panic!("{e}"));
+        let terrain_defs = super::terrain_style::TerrainCatalog::load(&root)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .types;
         let (building_array_material, building_array_material_night, building_layers) =
             super::buildings::array_materials(world, &root, &style);
         // ---- 材质 ----
@@ -473,6 +478,7 @@ impl FromWorld for WorldAssets {
             building_array_material_night,
             building_layers,
             terrain_palette: style.terrain,
+            terrain_defs,
             flag_pole,
             flag_cloth,
             hq_rings,

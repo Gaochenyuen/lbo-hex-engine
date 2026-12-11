@@ -10,6 +10,7 @@ use super::mesh_kit::MeshBuilder;
 use crate::hexmap::{self, HEX_RADIUS};
 use crate::view::{Hex, KeypointView, MapView, ELEV_MAX};
 use bevy::prelude::*;
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
 
@@ -44,6 +45,14 @@ const FLAG_BUILDING: u8 = 1 << 3;
 const FLAG_ROAD: u8 = 1 << 4;
 const FLAG_BRIDGE: u8 = 1 << 5;
 
+/// 自定义地块在渲染缓存中的轻量副本。
+#[derive(Clone, Copy, Debug)]
+pub struct CustomTerrain {
+    pub color: [u8; 3],
+    pub height: f32,
+    pub decor: super::terrain_style::Decor,
+}
+
 /// 预计算的地图几何与查询缓存（每 `scene_revision` 构建一次）。
 ///
 /// 取代逐帧/逐高亮层反复扫描整张地图的 `build_corner_heights` 与 `BTreeSet`/`BTreeMap`
@@ -62,10 +71,21 @@ pub struct TerrainCache {
     /// 地图上所有去重后的屋顶高度，按从高到低排序（供 O(平面数) 屋顶拾取）。
     pub roof_planes: Vec<f32>,
     pub bounds: (Vec2, Vec2),
+    /// 每格的自定义地块外观（无则为 None）。
+    pub custom: Vec<Option<CustomTerrain>>,
 }
 
 impl TerrainCache {
     pub fn build(scene_revision: u64, map: &MapView) -> Self {
+        Self::build_with_defs(scene_revision, map, &BTreeMap::new())
+    }
+
+    /// 带内容包自定义地块定义构建缓存。
+    pub fn build_with_defs(
+        scene_revision: u64,
+        map: &MapView,
+        defs: &BTreeMap<String, super::terrain_style::TerrainDef>,
+    ) -> Self {
         let cols = map.cols.max(0);
         let rows = map.rows.max(0);
         let total = (cols as usize) * (rows as usize);
@@ -75,6 +95,7 @@ impl TerrainCache {
         let mut water_y = vec![0.0f32; total];
         let mut roof_y = vec![f32::NAN; total];
         let mut edge_y_arr = vec![0.0f32; total];
+        let mut custom = vec![None; total];
 
         let idx_of = |c: i32, r: i32| -> Option<usize> {
             if c < 0 || r < 0 || c >= cols || r >= rows {
@@ -121,6 +142,17 @@ impl TerrainCache {
                 elevations[i] = e.clamp(-128, 127) as i8;
             }
         }
+        for (&h, id) in &map.terrain {
+            let (c, r) = hexmap::axial_to_offset(h);
+            if let Some(i) = idx_of(c, r) {
+                let def = defs.get(id);
+                custom[i] = Some(CustomTerrain {
+                    color: def.map(|d| d.color).unwrap_or([220, 80, 220]),
+                    height: def.map(|d| d.safe_height()).unwrap_or(0.05),
+                    decor: def.map(|d| d.decor).unwrap_or_default(),
+                });
+            }
+        }
         for h in bridge_hexes_fast(cols, rows, &flags) {
             let (c, r) = hexmap::axial_to_offset(h);
             if let Some(i) = idx_of(c, r) {
@@ -134,10 +166,14 @@ impl TerrainCache {
                 let i = (r as usize) * (cols as usize) + (c as usize);
                 let f = flags[i];
                 let elev = elevations[i] as f32 * ELEV_STEP;
-                let base = base_height_from_flags(c, r, f);
+                let base = custom[i]
+                    .map(|c| c.height)
+                    .unwrap_or_else(|| base_height_from_flags(c, r, f));
                 center_y[i] = base + elev;
                 water_y[i] = H_WATER + elev;
-                let e_base = if (f & FLAG_OBSTACLE) != 0 {
+                let e_base = if custom[i].is_some() {
+                    base
+                } else if (f & FLAG_OBSTACLE) != 0 {
                     base.min(H_SLOPE_CAP)
                 } else {
                     base
@@ -199,6 +235,7 @@ impl TerrainCache {
             roof_y,
             corner_y,
             roof_planes,
+            custom,
             bounds: map_bounds(map),
         }
     }
@@ -436,6 +473,20 @@ pub(super) fn build_corner_heights(map: &MapView) -> HashMap<CornerKey, f32> {
     acc.into_iter()
         .map(|(key, (sum, count))| (key, sum / count.max(1) as f32))
         .collect()
+}
+
+/// 自定义地块的地表颜色：与内置地表使用同一海拔/抖动规则。
+#[inline]
+fn custom_tile_color(col: i32, row: i32, custom: CustomTerrain, elev: f32) -> Color {
+    let j = jitter(col, row, 3);
+    let base = Color::srgb_u8(custom.color[0], custom.color[1], custom.color[2]);
+    let s = base.to_srgba();
+    let fac = 1.0 + elev * 0.035;
+    Color::srgb(
+        (s.red * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
+        (s.green * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
+        (s.blue * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
+    )
 }
 
 /// 地形配色（扁平标志版，无 BTreeSet 查找）。
@@ -742,7 +793,7 @@ pub fn spawn_terrain(
     assets: &WorldAssets,
     meshes: &mut Assets<Mesh>,
 ) -> TerrainCache {
-    let cache = TerrainCache::build(scene_revision, map);
+    let cache = TerrainCache::build_with_defs(scene_revision, map, &assets.terrain_defs);
 
     // 1. 按 12×12 区块构建地图网格：
     //    地表 + 水面 + 道路 + 树木/岩石 全部使用相同的无光照不透明背面剔除顶点色材质，
@@ -782,18 +833,20 @@ pub fn spawn_terrain(
                 for col in c0..c1 {
                     let i = (row as usize) * (cache.cols as usize) + (col as usize);
                     let f = cache.flags[i];
+                    let custom = cache.custom[i];
+                    // 自定义地块覆盖内置地块的地表外观；规则语义仍由内容包展开到 flags。
+                    let visual_f = if custom.is_some() { 0 } else { f };
                     let h = hexmap::axial_from_offset(col, row);
                     let center = hexmap::axial_to_world(h);
-                    let base = tile_color_from_flags(
-                        col,
-                        row,
-                        f,
-                        cache.elevations[i] as f32,
-                        palette,
-                    );
+                    let elev = cache.elevations[i] as f32;
+                    let base = if let Some(c) = custom {
+                        custom_tile_color(col, row, c, elev)
+                    } else {
+                        tile_color_from_flags(col, row, f, elev, palette)
+                    };
 
                     // 若该格及其全部 6 个邻格均在图内且皆为建筑，其地表完全被建筑屋顶与外墙封闭，可跳过。
-                    let buried_building = (f & FLAG_BUILDING) != 0
+                    let buried_building = (visual_f & FLAG_BUILDING) != 0
                         && h.neighbors().iter().all(|&n| cache.is_building(n));
                     if !buried_building {
                         // 白天沿用烘焙方向光（配合 unlit 材质）；黑夜走真实 PBR 月光，关闭地表烘焙避免与月光方向冲突。
@@ -811,7 +864,7 @@ pub fn spawn_terrain(
 
                     push_hex_grid_edges(&mut grid_mb, &cache, h, i);
 
-                    if (f & FLAG_WATER) != 0 {
+                    if (visual_f & FLAG_WATER) != 0 {
                         if night {
                             // 黑夜水体独立为光泽 PBR 网格，呈现深夜月光反光层次。
                             let shade = if cache.elevations[i] < 0 { 0.80 } else { 1.0 };
@@ -832,9 +885,9 @@ pub fn spawn_terrain(
                         }
                     }
 
-                    if (f & FLAG_ROAD) != 0 {
+                    if (visual_f & FLAG_ROAD) != 0 {
                         opaque_mb.set_bake_light(!night);
-                        let is_bridge = (f & FLAG_BRIDGE) != 0;
+                        let is_bridge = (visual_f & FLAG_BRIDGE) != 0;
                         let y = if is_bridge {
                             cache.water_y[i] + 0.55
                         } else {
@@ -848,7 +901,8 @@ pub fn spawn_terrain(
                         opaque_mb.hex_face(center, y, HEX_RADIUS * 0.70, color);
                     }
 
-                    if (f & FLAG_FOREST) != 0 {
+                    let custom_trees = custom.is_some_and(|c| c.decor == super::terrain_style::Decor::Tree);
+                    if (visual_f & FLAG_FOREST) != 0 || custom_trees {
                         let y = cache.center_y[i];
                         let n = 3 + (hash2(col, row).abs() * 2.0) as i32;
                         for k in 0..n {
@@ -873,7 +927,8 @@ pub fn spawn_terrain(
                         }
                     }
 
-                    if (f & FLAG_OBSTACLE) != 0 {
+                    let custom_rocks = custom.is_some_and(|c| c.decor == super::terrain_style::Decor::Rock);
+                    if (visual_f & FLAG_OBSTACLE) != 0 || custom_rocks {
                         let y = cache.center_y[i];
                         for k in 0..2 {
                             let a = hash2(col * 11 + k, row * 13 + k * 5) * std::f32::consts::TAU;
@@ -1211,6 +1266,30 @@ mod tests {
         let heights = build_corner_heights(&map);
         let y = heights.get(&corner_key(pa)).copied().unwrap_or(f32::NAN);
         assert!(y.is_finite(), "共享棱高必须是有限值");
+    }
+
+    #[test]
+    fn custom_terrain_uses_definition_color_and_height() {
+        let mut map = MapView { cols: 4, rows: 3, ..default() };
+        let h = hexmap::axial_from_offset(1, 1);
+        map.terrain.insert(h, "swamp".into());
+        let mut defs = BTreeMap::new();
+        defs.insert(
+            "swamp".to_string(),
+            super::super::terrain_style::TerrainDef {
+                label: "沼泽".into(),
+                color: [40, 60, 50],
+                height: 0.2,
+                decor: super::super::terrain_style::Decor::Tree,
+                base: Some("forest".into()),
+            },
+        );
+        let cache = TerrainCache::build_with_defs(1, &map, &defs);
+        let custom = cache.custom[cache.index(h).unwrap()].unwrap();
+        assert_eq!(custom.color, [40, 60, 50]);
+        assert!((custom.height - 0.2).abs() < 1e-6);
+        assert_eq!(custom.decor, super::super::terrain_style::Decor::Tree);
+        assert!((cache.center_y[cache.index(h).unwrap()] - 0.2).abs() < 1e-6);
     }
 
     #[test]

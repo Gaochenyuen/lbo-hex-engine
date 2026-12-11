@@ -14,6 +14,7 @@ pub mod model_kit;
 pub mod models;
 pub mod support;
 pub mod terrain;
+pub mod terrain_style;
 pub mod units;
 
 use crate::camera::{CameraFocus, CameraRig};

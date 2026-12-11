@@ -165,6 +165,10 @@ pub struct MapView {
     /// 只保存非零海拔。
     #[serde(default)]
     pub elevations: BTreeMap<Hex, i32>,
+    /// 内容包自定义地块：每格至多一种类型，键来自 `assets/terrain.json`。
+    /// 与内置地形集合可同时存在；规则由内容包按类型的 `base` 展开。
+    #[serde(default)]
+    pub terrain: BTreeMap<Hex, String>,
 }
 
 impl MapView {

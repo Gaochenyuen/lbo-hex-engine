@@ -61,7 +61,7 @@ pub fn load_all(dir: &Path) -> Vec<((String, u8), VehicleTemplate)> {
     out
 }
 
-/// 读取并解析单个 HVM 文件（车体含近/远景抽稀版）。缺失/损坏时返回 `None` 并告警。
+/// 读取并解析单个 HVM 文件（有 `simplified/` 同名文件时同步载入简化完整网格，不做抽稀）。缺失/损坏时返回 `None` 并告警。
 pub(super) fn load_single(path: &Path) -> Option<VehicleTemplate> {
     load_template(path)
         .inspect_err(|error| warn!("预制模型不可用 {}：{error}", path.display()))
@@ -175,26 +175,22 @@ mod tests {
                 .indices()
                 .map(|i| i.len() / 3)
                 .unwrap_or_default();
-            let body_far_tris = template
-                .body_far
-                .indices()
-                .map(|i| i.len() / 3)
-                .unwrap_or_default();
             assert!(body_full_tris > 5_000, "{name}/{faction} 原版车体过少");
             assert!(body_tris > 300, "{name}/{faction} 车体三角形过少");
             assert!(
                 body_tris <= body_full_tris,
-                "{name}/{faction} 抽稀车体不应比原版更密"
+                "{name}/{faction} 优化车体不应比原版更密"
             );
             assert!(
                 body_tris <= 24_000,
-                "{name}/{faction} 车体抽稀后仍有 {body_tris} 三角形"
+                "{name}/{faction} 优化车体仍有 {body_tris} 三角形"
             );
-            assert!(body_far_tris > 0, "{name}/{faction} 缺少远景车体");
-            assert!(
-                body_far_tris <= body_tris,
-                "{name}/{faction} 远景网格不应比近景更密"
-            );
+            if !template.uses_simplified {
+                assert_eq!(
+                    body_tris, body_full_tris,
+                    "{name}/{faction} 未提供简化文件时应保留完整原版网格，不应做抽稀"
+                );
+            }
             let needs_turret = !matches!(
                 name.as_str(),
                 "Truck" | "AttackHeli" | "TransportHeli" | "HeavyTransportHeli"
@@ -205,21 +201,23 @@ mod tests {
                     .as_ref()
                     .unwrap_or_else(|| panic!("{name}/{faction} 缺少炮塔"));
                 let turret_tris = turret.indices().map(|i| i.len() / 3).unwrap_or_default();
-                let turret_far = template
-                    .turret_far
+                let turret_full_tris = template
+                    .turret_full
                     .as_ref()
-                    .unwrap_or_else(|| panic!("{name}/{faction} 缺少远景炮塔"));
-                let turret_far_tris = turret_far.indices().map(|i| i.len() / 3).unwrap_or_default();
+                    .and_then(|m| m.indices())
+                    .map(|i| i.len() / 3)
+                    .unwrap_or_default();
                 assert!(turret_tris > 100, "{name}/{faction} 炮塔三角形过少");
                 assert!(
                     turret_tris <= 12_000,
-                    "{name}/{faction} 炮塔抽稀后仍有 {turret_tris} 三角形"
+                    "{name}/{faction} 优化炮塔仍有 {turret_tris} 三角形"
                 );
-                assert!(turret_far_tris > 0, "{name}/{faction} 缺少远景炮塔");
-                assert!(
-                    turret_far_tris <= turret_tris,
-                    "{name}/{faction} 远景炮塔不应比近景更密"
-                );
+                if !template.uses_simplified {
+                    assert_eq!(
+                        turret_tris, turret_full_tris,
+                        "{name}/{faction} 未提供简化文件时炮塔不应做抽稀"
+                    );
+                }
                 assert!(
                     template.turret_pivot.y > 0.5,
                     "{name}/{faction} 炮塔枢轴高度异常"
@@ -229,6 +227,48 @@ mod tests {
             }
             assert!(template.height > 2.0, "{name}/{faction} 模型高度异常");
         }
+    }
+
+    #[test]
+    fn simplified_models_load_without_decimation() {
+        let dir = vehicles_dir();
+        if !dir.join("simplified").is_dir() {
+            return;
+        }
+        let loaded = load_all(&dir);
+        let mut simplified_count = 0usize;
+        let mut full_only_count = 0usize;
+        for ((name, faction), template) in loaded {
+            if name == "Apc" {
+                assert!(!template.uses_simplified, "Apc 应直接沿用原版网格");
+                assert_eq!(
+                    template.body.indices().map(|i| i.len()),
+                    template.body_full.indices().map(|i| i.len()),
+                    "Apc 不应被抽稀"
+                );
+                full_only_count += 1;
+                continue;
+            }
+            assert!(
+                template.uses_simplified,
+                "模型 {name}/faction={faction} 应优先使用 simplified/ 完整简化网格"
+            );
+            let bt = template.body.indices().map(|i| i.len() / 3).unwrap_or(0);
+            let tt = template
+                .turret
+                .as_ref()
+                .and_then(|m| m.indices())
+                .map(|i| i.len() / 3)
+                .unwrap_or(0);
+            assert!(
+                bt + tt <= 17_000,
+                "{name}/{faction} 简化后总三角形数 {} 超出 17k 预算",
+                bt + tt
+            );
+            simplified_count += 1;
+        }
+        assert_eq!(simplified_count, 32, "应命中全部 32 款（P0+P1+P2）简化模型");
+        assert_eq!(full_only_count, 2, "其余 2 款 Apc 应沿用完整原版网格");
     }
 
     #[test]

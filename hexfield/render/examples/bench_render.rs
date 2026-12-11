@@ -967,10 +967,9 @@ fn bench_interaction(city_view: WorldView, detail: ModelDetail, msaa: MsaaLevel)
                 turret_full,
                 body,
                 turret,
-                body_far,
-                turret_far,
                 turret_pivot,
                 height,
+                uses_simplified,
             } = template;
             let rotors = vehicle_assets::build_rotors(&rotor_catalog, &name, faction, &mut meshes);
             let mut make = |body: Mesh, turret: Option<Mesh>, rotors: Vec<hexfield_render::registry::RotorSpec>| UnitModel {
@@ -983,9 +982,20 @@ fn bench_interaction(city_view: WorldView, detail: ModelDetail, msaa: MsaaLevel)
                 foot: false,
             };
             let full = make(body_full, turret_full, rotors.clone());
-            let near = make(body, turret, rotors.clone());
-            let far = make(body_far, turret_far, rotors);
-            cache.insert_templates(&name, faction, TemplateSet { full, near, far });
+            let opt = if uses_simplified {
+                make(body, turret, rotors)
+            } else {
+                full.clone()
+            };
+            cache.insert_templates(
+                &name,
+                faction,
+                TemplateSet {
+                    full,
+                    near: opt.clone(),
+                    far: opt,
+                },
+            );
         }
 
         let sides = SideStyle::default_palette();

@@ -5,8 +5,7 @@
 //! - `HEXFIELD_MSAA=off|2|4|8`：MSAA 覆盖；
 //! - `HEXFIELD_FAR_LOD=0`：关闭远景 LOD；
 //! - `HEXFIELD_NO_INDIRECT=0`：恢复 GPU 间接绘制；
-//! - `HEXFIELD_AUTO_QUALITY=0`：关闭核显自动轻量画质；
-//! - `HEXFIELD_GEOMETRY_CACHE`：HVM 抽稀网格缓存目录。
+//! - `HEXFIELD_AUTO_QUALITY=0`：关闭核显自动轻量画质。
 
 use bevy::prelude::*;
 use std::path::PathBuf;
@@ -41,7 +40,7 @@ impl MsaaLevel {
 /// 兵模细节档位。
 ///
 /// - `High`：原版 HVM 网格，保留全部三角形与双面材质（最高画质，默认）；
-/// - `Optimized`：HVM 载入时抽稀 + 距离 LOD + 单位背面剔除（推荐核显）；
+/// - `Optimized`：优先完整渲染 `simplified/` 删细节简化模型（无抽稀），并开启背面剔除与步兵远景 LOD（推荐核显）；
 /// - `Low`：程序化低模（最低负载）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize)]
 pub enum ModelDetail {
@@ -55,7 +54,7 @@ impl ModelDetail {
     pub fn label(self) -> &'static str {
         match self {
             ModelDetail::High => "高（原版网格）",
-            ModelDetail::Optimized => "优化（抽稀 + LOD）",
+            ModelDetail::Optimized => "优化（简化模型）",
             ModelDetail::Low => "低（程序化低模）",
         }
     }
@@ -73,7 +72,7 @@ impl ModelDetail {
         !matches!(self, ModelDetail::Low)
     }
 
-    /// 是否启用抽稀、距离 LOD 与单位背面剔除。
+    /// 是否启用简化模型优化档、步兵距离 LOD 与单位背面剔除。
     pub fn is_optimized(self) -> bool {
         matches!(self, ModelDetail::Optimized)
     }

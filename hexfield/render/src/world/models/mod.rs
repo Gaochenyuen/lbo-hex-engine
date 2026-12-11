@@ -396,16 +396,17 @@ fn sync_templates(
         let templates = vehicle_assets::load_all(&dir);
         let rotor_catalog: vehicle_assets::Rotors =
             read_bindings(&dir, "rotors.json");
+        let mut simplified_count = 0usize;
+        let mut full_only_count = 0usize;
         for ((name, faction), template) in templates {
             let vehicle_assets::VehicleTemplate {
                 body_full,
                 turret_full,
                 body,
                 turret,
-                body_far,
-                turret_far,
                 turret_pivot,
                 height,
+                uses_simplified,
             } = template;
             let rotors = vehicle_assets::build_rotors(&rotor_catalog, &name, faction, &mut meshes);
             let mut make = |body: Mesh, turret: Option<Mesh>, rotors: Vec<crate::registry::RotorSpec>| UnitModel {
@@ -418,13 +419,28 @@ fn sync_templates(
                 foot: false,
             };
             let full = make(body_full, turret_full, rotors.clone());
-            let near = make(body, turret, rotors.clone());
-            let far = make(body_far, turret_far, rotors);
-            cache.insert_templates(&name, faction, TemplateSet { full, near, far });
+            let opt = if uses_simplified {
+                simplified_count += 1;
+                make(body, turret, rotors)
+            } else {
+                full_only_count += 1;
+                full.clone()
+            };
+            cache.insert_templates(
+                &name,
+                faction,
+                TemplateSet {
+                    full,
+                    near: opt.clone(),
+                    far: opt,
+                },
+            );
         }
         *loaded = true;
         if cache.has_templates() {
-            info!("已加载预制战车模型（原版 / 抽稀近景 / 远景三级）");
+            info!(
+                "已加载预制战车模型（原版完整网格 / 优化档：简化完整模型 {simplified_count} 个，沿用原版 {full_only_count} 个，无抽稀）"
+            );
         }
     } else if *loaded || cache.has_templates() {
         // 低模立即释放预制句柄；仍在场景中的旧网格会在下一帧重建时释放。

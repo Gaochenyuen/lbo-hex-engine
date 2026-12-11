@@ -235,7 +235,7 @@ impl ModelRegistry {
 /// 模型缓存键：模型名 + 阵营 + 血量 + 架设状态 + 装备体系 + 步兵姿态。
 pub type ModelKey = (String, u8, i32, bool, u8, InfantryState);
 
-/// 预制网格模板的三个细节级别（原版 / 抽稀近景 / 远景粗 LOD）。
+/// 预制网格模板的细节级别（原版 / 优化近景 / 远景）。
 pub struct TemplateSet {
     pub full: UnitModel,
     pub near: UnitModel,
@@ -253,8 +253,11 @@ pub struct ModelCache {
     templates_full: HashMap<(String, u8), UnitModel>,
     templates_near: HashMap<(String, u8), UnitModel>,
     templates_far: HashMap<(String, u8), UnitModel>,
-    /// 模型名 → 已有预制模板的阵营位掩码（供 has_lod 零分配 O(1) 查询）。
+    /// 模型名 → 已有预制模板的阵营位掩码（供 is_lod_cached 零分配 O(1) 查询）。
     template_factions: HashMap<String, u8>,
+    /// 模型名 → 近/远景网格不同、需做距离 LOD 切换的阵营位掩码。
+    /// 简化直渲模型在近/远景共享同一完整网格，无需距离切换。
+    lod_factions: HashMap<String, u8>,
     /// 模板集合版本号：加载/释放时 +1，单位视图据此重建几何。
     templates_version: u64,
 }
@@ -262,6 +265,7 @@ pub struct ModelCache {
 impl ModelCache {
     /// 注册一套预制模板（模型包启动/惰性加载时调用）。
     pub fn insert_templates(&mut self, name: &str, faction: u8, set: TemplateSet) {
+        let distinct_lod = set.near.body != set.far.body || set.near.turret != set.far.turret;
         self.templates_full
             .insert((name.to_owned(), faction), set.full);
         self.templates_near
@@ -270,6 +274,11 @@ impl ModelCache {
             .insert((name.to_owned(), faction), set.far);
         if faction < 8 {
             *self.template_factions.entry(name.to_owned()).or_insert(0) |= 1u8 << faction;
+            if distinct_lod {
+                *self.lod_factions.entry(name.to_owned()).or_insert(0) |= 1u8 << faction;
+            } else if let Some(mask) = self.lod_factions.get_mut(name) {
+                *mask &= !(1u8 << faction);
+            }
         }
         self.templates_version += 1;
     }
@@ -280,6 +289,7 @@ impl ModelCache {
         self.templates_near.clear();
         self.templates_far.clear();
         self.template_factions.clear();
+        self.lod_factions.clear();
         self.templates_version += 1;
     }
 
@@ -296,7 +306,7 @@ impl ModelCache {
         registry.is_foot(name)
             || (faction < 8
                 && self
-                    .template_factions
+                    .lod_factions
                     .get(name)
                     .is_some_and(|mask| (mask & (1u8 << faction)) != 0))
     }

@@ -74,10 +74,9 @@ fn template_set(template: VehicleTemplate, meshes: &mut Assets<Mesh>) -> Templat
         turret_full,
         body,
         turret,
-        body_far,
-        turret_far,
         turret_pivot,
         height,
+        uses_simplified,
     } = template;
     let mut make = |body: Mesh, turret: Option<Mesh>| UnitModel {
         muzzle: None,
@@ -89,7 +88,14 @@ fn template_set(template: VehicleTemplate, meshes: &mut Assets<Mesh>) -> Templat
         foot: false,
     };
     let full = make(body_full, turret_full);
-    let near = make(body, turret);
-    let far = make(body_far, turret_far);
-    TemplateSet { full, near, far }
+    let opt = if uses_simplified {
+        make(body, turret)
+    } else {
+        full.clone()
+    };
+    TemplateSet {
+        full,
+        near: opt.clone(),
+        far: opt,
+    }
 }

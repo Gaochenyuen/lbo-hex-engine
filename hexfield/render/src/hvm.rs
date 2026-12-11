@@ -1,66 +1,87 @@
-//! HVM1 mesh decoding, color conversion and near/far LOD generation.
+//! HVM1 mesh decoding and color conversion (no runtime decimation).
 use bevy::{
     asset::RenderAssetUsages,
     prelude::*,
     render::mesh::{Indices, MeshAabb, PrimitiveTopology},
 };
-use std::{collections::HashMap, path::Path};
+use std::path::{Path, PathBuf};
 
-/// 与 `convert_vehicles.py` 保持一致：位置量化单位。
+/// 与 `convert_vehicle_hvm.py` 保持一致：位置量化单位。
 pub const POS_SCALE: f32 = 2048.0;
-
-/// 车体/炮塔的三角形预算。美术交付的 HVM 单个载具常有 10~40 万三角形，
-/// 在 1600×900 的战术视角里绝大多数只是几个像素，几何处理却要吃掉整帧。
-/// 这里在载入时做一次“网格聚类抽稀”（顶点按空间网格合并、退化三角形丢弃），
-/// 把每个载具压到 1 万三角形上下，轮廓和涂装仍然保留。
-const BODY_TRI_BUDGET: usize = 12_000;
-const TURRET_TRI_BUDGET: usize = 4_000;
-/// 抽稀网格沿最长轴划分的格数。数值越大保留细节越多、三角形也越多。
-const BODY_CELLS_ACROSS: f32 = 42.0;
-const TURRET_CELLS_ACROSS: f32 = 56.0;
-
-/// 远景 LOD：单位在屏幕上只有几个像素时，用更粗的网格。
-const BODY_FAR_TRI_BUDGET: usize = 3_000;
-const TURRET_FAR_TRI_BUDGET: usize = 1_200;
-const BODY_FAR_CELLS_ACROSS: f32 = 18.0;
-const TURRET_FAR_CELLS_ACROSS: f32 = 24.0;
 
 /// 一个兵种/模型体系对应的运行时网格。
 ///
-/// `*_full` 是原版 HVM 网格；`body/turret` 是近景抽稀版；`*_far` 是远景粗 LOD。
-/// 设置面板可在三者之间切换，默认使用 `*_full`。
+/// `*_full` 是原版 HVM 完整网格；若同目录 `simplified/` 下存在手工删减细节的简化版 HVM，
+/// 则 `body/turret` 使用简化版完整网格（`uses_simplified = true`）；否则直接使用原版完整网格，
+/// 不再执行任何运行期顶点聚类抽稀。
 pub struct VehicleTemplate {
     pub body_full: Mesh,
     pub turret_full: Option<Mesh>,
     pub body: Mesh,
     pub turret: Option<Mesh>,
-    pub body_far: Mesh,
-    pub turret_far: Option<Mesh>,
     pub turret_pivot: Vec3,
     pub height: f32,
+    /// 是否加载了 `simplified/` 目录下的删细节完整简化模型。
+    pub uses_simplified: bool,
 }
 
-/// Load all mesh levels from a model file.
+/// 若同级 `simplified/` 子目录中存在同名简化 HVM，返回其路径。
+pub fn simplified_sibling(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let file_name = path.file_name()?;
+    let candidate = dir.join("simplified").join(file_name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Load full and optional simplified meshes from a model file without decimation.
 pub fn load_template(path: &Path) -> Result<VehicleTemplate, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}：{error}", path.display()))?;
+    if let Some(simple_path) = simplified_sibling(path) {
+        match std::fs::read(&simple_path)
+            .map_err(|error| format!("{}：{error}", simple_path.display()))
+            .and_then(|simple_bytes| parse_with_simplified(&bytes, &simple_bytes))
+        {
+            Ok(template) => return Ok(template),
+            Err(error) => {
+                warn!(
+                    "简化模型不可用 {}（沿用原版完整网格）：{error}",
+                    simple_path.display()
+                );
+            }
+        }
+    }
     parse(&bytes).map_err(|error| format!("{}：{error}", path.display()))
 }
 
-pub fn parse(bytes: &[u8]) -> Result<VehicleTemplate, String> {
-    let (height, turret_pivot, body_full, turret_full) = source_meshes(bytes)?;
-    let cached = std::env::var_os("HEXFIELD_GEOMETRY_CACHE")
-        .and_then(|dir| cooked::load(&cooked::path(Path::new(&dir), bytes)));
-    let [body, turret, body_far, turret_far] =
-        cached.unwrap_or_else(|| reduced(&body_full, &turret_full));
+/// Parse original HVM bytes alongside a detail-reduced simplified HVM.
+pub fn parse_with_simplified(
+    full_bytes: &[u8],
+    simplified_bytes: &[u8],
+) -> Result<VehicleTemplate, String> {
+    let (height, turret_pivot, body_full, turret_full) = source_meshes(full_bytes)?;
+    let (_, _, body_simple, turret_simple) = source_meshes(simplified_bytes)?;
     Ok(VehicleTemplate {
         body_full: make_mesh_from_raw(body_full)?,
         turret_full: make_optional_mesh(turret_full)?,
-        body: make_mesh_from_raw(body)?,
-        turret: make_optional_mesh(turret)?,
-        body_far: make_mesh_from_raw(body_far)?,
-        turret_far: make_optional_mesh(turret_far)?,
+        body: make_mesh_from_raw(body_simple)?,
+        turret: make_optional_mesh(turret_simple)?,
         turret_pivot,
         height,
+        uses_simplified: true,
+    })
+}
+
+/// Parse HVM bytes directly as complete meshes (no decimation).
+pub fn parse(bytes: &[u8]) -> Result<VehicleTemplate, String> {
+    let (height, turret_pivot, body_full, turret_full) = source_meshes(bytes)?;
+    Ok(VehicleTemplate {
+        body_full: make_mesh_from_raw(body_full.clone())?,
+        turret_full: make_optional_mesh(turret_full.clone())?,
+        body: make_mesh_from_raw(body_full)?,
+        turret: make_optional_mesh(turret_full)?,
+        turret_pivot,
+        height,
+        uses_simplified: false,
     })
 }
 
@@ -80,23 +101,6 @@ fn source_meshes(bytes: &[u8]) -> Result<(f32, Vec3, RawMesh, RawMesh), String> 
 
     Ok((height, turret_pivot, body_full, turret_full))
 }
-
-fn reduced(body_full: &RawMesh, turret_full: &RawMesh) -> [RawMesh; 4] {
-    let mut body = body_full.clone();
-    let mut body_far = body_full.clone();
-    body.optimize(BODY_TRI_BUDGET, BODY_CELLS_ACROSS);
-    body_far.optimize(BODY_FAR_TRI_BUDGET, BODY_FAR_CELLS_ACROSS);
-
-    let mut turret = turret_full.clone();
-    let mut turret_far = turret_full.clone();
-    turret.optimize(TURRET_TRI_BUDGET, TURRET_CELLS_ACROSS);
-    turret_far.optimize(TURRET_FAR_TRI_BUDGET, TURRET_FAR_CELLS_ACROSS);
-
-    [body, turret, body_far, turret_far]
-}
-
-mod cooked;
-pub use cooked::prepare;
 
 fn make_mesh_from_raw(raw: RawMesh) -> Result<Mesh, String> {
     let (pos, nor, col, idx) = raw.into_parts();
@@ -124,112 +128,6 @@ impl RawMesh {
     fn into_parts(self) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 4]>, Vec<u32>) {
         (self.positions, self.normals, self.colors, self.indices)
     }
-
-    /// 三角形数超过 `budget` 时，用固定空间网格做一次顶点聚类抽稀。
-    ///
-    /// 每个格子里的顶点合并成一个代表点（位置/法线/颜色取平均），三个顶点
-    /// 落入同一格或相邻同格的退化三角形直接丢弃。对于 Blender 导出的高密度
-    /// 曲面，这一步能去掉 80%~95% 的三角形，而宏观轮廓基本不变。
-    fn optimize(&mut self, budget: usize, cells_across: f32) {
-        if self.indices.len() / 3 <= budget || self.positions.is_empty() {
-            return;
-        }
-        let reduced = self.cluster(cells_across);
-        if reduced.indices.len() >= 3 && reduced.indices.len() < self.indices.len() {
-            *self = reduced;
-        }
-    }
-
-    fn cluster(&self, cells_across: f32) -> RawMesh {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for p in &self.positions {
-            let p = Vec3::from_array(*p);
-            min = min.min(p);
-            max = max.max(p);
-        }
-        let extent = (max - min).max_element().max(1e-4);
-        let cell = (extent / cells_across.max(1.0)).max(1e-5);
-        let inv_cell = 1.0 / cell;
-
-        // 原始顶点 -> 聚类编号；同时累加每个聚类的代表属性。
-        let mut cell_map: HashMap<[i32; 3], u32> = HashMap::new();
-        let mut accum: Vec<ClusterAccum> = Vec::new();
-        let mut vertex_cluster = vec![0u32; self.positions.len()];
-        for (i, p) in self.positions.iter().enumerate() {
-            let key = [
-                ((p[0] - min.x) * inv_cell).floor() as i32,
-                ((p[1] - min.y) * inv_cell).floor() as i32,
-                ((p[2] - min.z) * inv_cell).floor() as i32,
-            ];
-            let idx = *cell_map.entry(key).or_insert_with(|| {
-                accum.push(ClusterAccum::default());
-                (accum.len() - 1) as u32
-            });
-            vertex_cluster[i] = idx;
-            let acc = &mut accum[idx as usize];
-            acc.position += Vec3::from_array(*p);
-            acc.normal += Vec3::from_array(self.normals[i]);
-            for c in 0..4 {
-                acc.color[c] += self.colors[i][c];
-            }
-            acc.count += 1;
-        }
-
-        let mut remap = vec![u32::MAX; accum.len()];
-        let mut positions = Vec::with_capacity(accum.len());
-        let mut normals = Vec::with_capacity(accum.len());
-        let mut colors = Vec::with_capacity(accum.len());
-        let mut indices = Vec::with_capacity(self.indices.len());
-        for tri in self.indices.chunks_exact(3) {
-            let mut out = [0u32; 3];
-            let mut degenerate = false;
-            for k in 0..3 {
-                let cluster = vertex_cluster[tri[k] as usize];
-                if k > 0 && cluster == out[k - 1] {
-                    degenerate = true;
-                    break;
-                }
-                // 环回顶点（第三个与第一个相同）同样退化。
-                if k == 2 && cluster == out[0] {
-                    degenerate = true;
-                    break;
-                }
-                if remap[cluster as usize] == u32::MAX {
-                    let acc = &accum[cluster as usize];
-                    let n = acc.count.max(1) as f32;
-                    remap[cluster as usize] = positions.len() as u32;
-                    positions.push((acc.position / n).to_array());
-                    let normal = acc.normal.normalize_or_zero();
-                    normals.push(normal.to_array());
-                    colors.push([
-                        acc.color[0] / n,
-                        acc.color[1] / n,
-                        acc.color[2] / n,
-                        acc.color[3] / n,
-                    ]);
-                }
-                out[k] = remap[cluster as usize];
-            }
-            if !degenerate {
-                indices.extend_from_slice(&out);
-            }
-        }
-        RawMesh {
-            positions,
-            normals,
-            colors,
-            indices,
-        }
-    }
-}
-
-#[derive(Default)]
-struct ClusterAccum {
-    position: Vec3,
-    normal: Vec3,
-    color: [f32; 4],
-    count: u32,
 }
 
 pub(crate) fn make_mesh(
@@ -297,8 +195,6 @@ impl<'a> Reader<'a> {
     fn mesh(&mut self) -> Result<RawMesh, String> {
         let vertex_count = self.u32()? as usize;
         let index_count = self.u32()? as usize;
-        // Sanity limit: a delivered vehicle should be far below this, while it
-        // prevents a corrupt header from trying to allocate gigabytes.
         if vertex_count > 4_000_000 || index_count > 12_000_000 {
             return Err(format!(
                 "implausible counts: {vertex_count} vertices, {index_count} indices"

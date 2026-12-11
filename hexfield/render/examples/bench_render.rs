@@ -189,6 +189,7 @@ fn load_map_json(path: &Path) -> WorldView {
         water: parse_set("water"),
         roads: parse_set("roads"),
         elevations,
+        ..default()
     };
 
     WorldView {
@@ -1862,6 +1863,126 @@ fn bench_cpu_profile(
     }
 }
 
+fn render_sky_shots(city_day: WorldView, airport_night: WorldView, out_dir: &Path) {
+    let mut city_night = city_day.clone();
+    city_night.map.night = true;
+    city_night.scene_revision += 1;
+
+    let run_views = |view: WorldView, shots: &[(&str, f32, f32, f32)]| {
+        let cfg = EngineConfig {
+            width: 1280,
+            height: 720,
+            model_detail: ModelDetail::Optimized,
+            msaa: MsaaLevel::X4,
+            shadows: false,
+            perf_debug: false,
+            fps_cap: 0,
+            ..default()
+        };
+        let assets = resolve_assets_dir(&None);
+        let mut app = App::new();
+        app.insert_resource(cfg.clone())
+            .insert_resource(AssetRoot(assets.clone()))
+            .insert_resource(ClearColor(Color::srgb_u8(8, 12, 17)))
+            .add_plugins(
+                DefaultPlugins
+                    .set(hexfield_render::app::thermal_task_pool_plugin())
+                    .set(AssetPlugin {
+                        file_path: assets.to_string_lossy().to_string(),
+                        ..default()
+                    })
+                    .set(hexfield_render::device::render_plugin())
+                    .set(WindowPlugin {
+                        primary_window: None,
+                        exit_condition: ExitCondition::DontExit,
+                        ..default()
+                    })
+                    .disable::<WinitPlugin>(),
+            )
+            .init_state::<AppState>()
+            .add_plugins(hexfield_render::app::EnginePlugin);
+        hexfield_render::app::configure_low_cpu_schedules(&mut app);
+
+        let mut image = Image::new_fill(
+            bevy::render::render_resource::Extent3d {
+                width: cfg.width,
+                height: cfg.height,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            &[0, 0, 0, 255],
+            bevy::render::render_resource::TextureFormat::Bgra8UnormSrgb,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        image.texture_descriptor.usage =
+            bevy::render::render_resource::TextureUsages::TEXTURE_BINDING
+                | bevy::render::render_resource::TextureUsages::COPY_DST
+                | bevy::render::render_resource::TextureUsages::COPY_SRC
+                | bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT;
+        let target = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+        let center = hexfield_render::world::terrain::map_center(&view.map);
+
+        app.insert_resource(RenderTargetImage(Some(target.clone())))
+            .insert_resource(HeadlessRender {
+                width: cfg.width,
+                height: cfg.height,
+                frames: 1,
+                output: PathBuf::new(),
+            })
+            .insert_resource(ViewFrame::new(view))
+            .insert_resource(PointerState::default())
+            .insert_resource(NextState::Pending(AppState::InGame));
+
+        while app.plugins_state() == PluginsState::Adding {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.finish();
+        app.cleanup();
+        for _ in 0..16 {
+            app.update();
+        }
+        for &(file, dist, pitch, yaw) in shots {
+            {
+                let mut rig = app.world_mut().resource_mut::<CameraRig>();
+                rig.focus = center;
+                rig.target_focus = center;
+                rig.distance = dist;
+                rig.target_distance = dist;
+                rig.pitch = pitch;
+                rig.target_pitch = pitch;
+                rig.yaw = yaw;
+                rig.target_yaw = yaw;
+            }
+            for _ in 0..10 {
+                app.update();
+            }
+            save_shot(&mut app, target.clone(), out_dir.join(format!("{file}.png")));
+        }
+    };
+
+    // 白天：低仰角直视太阳+云层、低仰角蓝天白云全景、常规高俯视边界检验
+    run_views(
+        city_day,
+        &[
+            ("day_horizon_sun", 115.0, 0.18, -0.36),
+            ("day_clouds_wide", 125.0, 0.20, 0.95),
+            ("day_overview", 215.0, 0.88, 0.25),
+        ],
+    );
+    // 黑夜：低仰角直视圆月+月晕夜云、低仰角繁星夜空、常规高俯视边界检验
+    run_views(
+        city_night,
+        &[
+            ("night_horizon_moon", 115.0, 0.18, 0.34),
+            ("night_overview", 215.0, 0.88, 0.25),
+        ],
+    );
+    run_views(
+        airport_night,
+        &[("night_airport_moon", 110.0, 0.18, 0.40)],
+    );
+}
+
 fn render_day_night_pair(
     name: &str,
     view: WorldView,
@@ -1990,6 +2111,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let shot_dir = arg_value(&args, "--shots").map(PathBuf::from);
     let night_shots_dir = arg_value(&args, "--night-shots").map(PathBuf::from);
+    let sky_shots_dir = arg_value(&args, "--sky-shots").map(PathBuf::from);
     let detail = match arg_value(&args, "--detail").as_deref() {
         Some("low") => ModelDetail::Low,
         Some("opt") | Some("optimized") => ModelDetail::Optimized,
@@ -2014,6 +2136,11 @@ fn main() {
         .unwrap_or(240);
 
     let city_view = load_map_json(Path::new("maps/城市巷战_大会战.json"));
+    if let Some(dir) = sky_shots_dir {
+        let airport_night = load_map_json(Path::new("maps/坚守机场_夜晚_.json"));
+        render_sky_shots(city_view, airport_night, &dir);
+        return;
+    }
     if cpu_profile {
         let mut city = city_view;
         let mut huge = synthetic_large_map(80, 80);

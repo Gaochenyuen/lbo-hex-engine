@@ -97,6 +97,10 @@ pub struct WorldAssets {
     pub ring_mesh: Handle<Mesh>,
     pub hover_hex_mesh: Handle<Mesh>,
     pub rotor_mesh: Handle<Mesh>,
+    /// 无限远程序化天空穹顶单三角形占位网格与昼/夜材质。
+    pub sky_mesh: Handle<Mesh>,
+    pub sky_material_day: Handle<crate::material::SkyMaterial>,
+    pub sky_material_night: Handle<crate::material::SkyMaterial>,
 }
 
 /// 带浅色弹身与十字尾翼的投弹模型，长轴沿局部 +X。
@@ -190,6 +194,7 @@ impl FromWorld for WorldAssets {
             ring_mesh,
             hover_hex_mesh,
             rotor_mesh,
+            sky_mesh,
         ) = {
             let mut meshes = world.resource_mut::<Assets<Mesh>>();
             let tracer = meshes.add(Cuboid::new(1.0, 0.08, 0.08));
@@ -199,6 +204,7 @@ impl FromWorld for WorldAssets {
             let ring = meshes.add(build_marker_ring(0.85, 1.0, Color::WHITE));
             let hover_hex = meshes.add(build_hover_hex_outline());
             let rotor = meshes.add(crate::registry::build_rotor_mesh(4.8));
+            let sky = meshes.add(crate::material::sky_dome_mesh());
             (
                 tracer,
                 shell,
@@ -208,6 +214,7 @@ impl FromWorld for WorldAssets {
                 ring,
                 hover_hex,
                 rotor,
+                sky,
             )
         };
 
@@ -219,6 +226,13 @@ impl FromWorld for WorldAssets {
             .types;
         let (building_array_material, building_array_material_night, building_layers) =
             super::buildings::array_materials(world, &root, &style);
+        let (sky_material_day, sky_material_night) = {
+            let mut sky_materials = world.resource_mut::<Assets<crate::material::SkyMaterial>>();
+            (
+                sky_materials.add(crate::material::SkyMaterial::day()),
+                sky_materials.add(crate::material::SkyMaterial::night()),
+            )
+        };
         // ---- 材质 ----
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
         let vertex_material = materials.add(StandardMaterial {
@@ -493,6 +507,9 @@ impl FromWorld for WorldAssets {
             ring_mesh,
             hover_hex_mesh,
             rotor_mesh,
+            sky_mesh,
+            sky_material_day,
+            sky_material_night,
         }
     }
 }

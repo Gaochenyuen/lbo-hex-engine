@@ -67,18 +67,27 @@ fn spawn_diorama(
         },
         Tonemapping::AcesFitted,
         DistanceFog {
-            color: Color::srgb_u8(7, 11, 16),
+            color: Color::srgb_u8(152, 184, 214),
             falloff: FogFalloff::Linear {
-                start: 55.0,
-                end: 160.0,
+                start: 85.0,
+                end: 240.0,
             },
             ..default()
         },
-        Transform::from_xyz(0.0, 26.0, 42.0).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
+        Transform::from_xyz(0.0, 22.0, 44.0).looking_at(Vec3::new(0.0, 2.5, 0.0), Vec3::Y),
         MenuCamera,
         ChildOf(root),
     ));
-    commands.insert_resource(ClearColor(Color::srgb_u8(6, 9, 13)));
+    commands.insert_resource(ClearColor(Color::srgb_u8(126, 158, 188)));
+    commands.spawn((
+        Mesh3d(assets.sky_mesh.clone()),
+        MeshMaterial3d(assets.sky_material_day.clone()),
+        Transform::IDENTITY,
+        bevy::render::view::NoFrustumCulling,
+        bevy::pbr::NotShadowCaster,
+        bevy::pbr::NotShadowReceiver,
+        ChildOf(root),
+    ));
     commands.insert_resource(AmbientLight {
         color: Color::srgb_u8(100, 120, 160),
         brightness: 260.0,

@@ -68,7 +68,18 @@ impl Plugin for WorldPlugin {
             "../building_array.wgsl",
             Shader::from_wgsl
         );
+        load_internal_asset!(
+            app,
+            crate::material::SKY_SHADER_HANDLE,
+            "../sky.wgsl",
+            Shader::from_wgsl
+        );
         app.add_plugins(MaterialPlugin::<crate::material::BuildingArrayMaterial>::default())
+            .add_plugins(MaterialPlugin::<crate::material::SkyMaterial> {
+                prepass_enabled: false,
+                shadows_enabled: false,
+                ..default()
+            })
             .init_resource::<BuiltWorld>()
             .init_resource::<terrain::TerrainCache>()
             .init_resource::<crate::badges::BadgeAssets>()
@@ -171,10 +182,24 @@ fn ensure_world(
 
     let night = view.map.night;
     commands.insert_resource(ClearColor(if night {
-        Color::srgb_u8(4, 7, 15)
+        Color::srgb_u8(6, 11, 23)
     } else {
-        Color::srgb_u8(9, 14, 19)
+        Color::srgb_u8(126, 158, 188)
     }));
+    // 程序化天空穹顶（单三角形反向 Z 远平面 + GPU Early-Z，含太阳/月亮、动态白云与夜间繁星）。
+    commands.spawn((
+        Mesh3d(assets.sky_mesh.clone()),
+        MeshMaterial3d(if night {
+            assets.sky_material_night.clone()
+        } else {
+            assets.sky_material_day.clone()
+        }),
+        Transform::IDENTITY,
+        bevy::render::view::NoFrustumCulling,
+        bevy::pbr::NotShadowCaster,
+        bevy::pbr::NotShadowReceiver,
+        ChildOf(root),
+    ));
     commands.insert_resource(AmbientLight {
         color: if night {
             Color::srgb_u8(105, 145, 218)
@@ -242,19 +267,19 @@ fn ensure_world(
         bevy::render::camera::Exposure { ev100: 10.7 },
         DistanceFog {
             color: if night {
-                Color::srgb_u8(7, 12, 24)
+                Color::srgb_u8(12, 22, 42)
             } else {
-                Color::srgb_u8(16, 23, 30)
+                Color::srgb_u8(168, 198, 224)
             },
             falloff: if night {
                 FogFalloff::Linear {
-                    start: 230.0,
-                    end: 690.0,
+                    start: 280.0,
+                    end: 860.0,
                 }
             } else {
                 FogFalloff::Linear {
-                    start: 300.0,
-                    end: 780.0,
+                    start: 360.0,
+                    end: 1050.0,
                 }
             },
             ..default()

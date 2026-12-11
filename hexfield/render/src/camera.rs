@@ -256,7 +256,7 @@ fn camera_input(
             }
             DragMode::LeftRotate | DragMode::MiddleRotate => {
                 rig.target_yaw -= movement.x * 0.0055;
-                rig.target_pitch = (rig.target_pitch + movement.y * 0.0045).clamp(0.28, 1.38);
+                rig.target_pitch = (rig.target_pitch + movement.y * 0.0045).clamp(0.18, 1.38);
                 input_out.write(crate::input::EngineInput::CameraGesture {
                     kind: crate::input::CameraGestureKind::Rotate,
                     delta: movement.length(),

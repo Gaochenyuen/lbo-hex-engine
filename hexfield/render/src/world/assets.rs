@@ -77,8 +77,12 @@ pub struct WorldAssets {
     pub rock: Handle<Mesh>,
     /// 所有建筑共用一张纹理数组扩展材质（白天，每个空间区块仅需 1 次绘制调用）。
     pub building_array_material: Handle<crate::material::BuildingArrayMaterial>,
+    /// 白天无阴影快速解析光照建筑材质（跳过通用 PBR，大幅降低城市场景 GPU 开销）。
+    pub building_array_material_fast: Handle<crate::material::BuildingArrayMaterial>,
     /// 黑夜专属建筑纹理数组 PBR 材质（冷月光色调 + 外墙稀疏暖色窗灯自发光）。
     pub building_array_material_night: Handle<crate::material::BuildingArrayMaterial>,
+    /// 黑夜无阴影快速解析光照建筑材质（冷月光 + 暖色窗灯，跳过通用 PBR）。
+    pub building_array_material_night_fast: Handle<crate::material::BuildingArrayMaterial>,
     /// 建筑类型键 → 4 个变体（wall_a, wall_b, roof_a, roof_b）在纹理数组中的层索引。
     pub building_layers: std::collections::BTreeMap<String, [u32; 4]>,
     pub flag_pole: Handle<Mesh>,
@@ -101,6 +105,10 @@ pub struct WorldAssets {
     pub sky_mesh: Handle<Mesh>,
     pub sky_material_day: Handle<crate::material::SkyMaterial>,
     pub sky_material_night: Handle<crate::material::SkyMaterial>,
+    /// 轻量黑夜月光材质（无实时阴影时用于水面与单位，替代高开销通用 PBR）。
+    pub water_night_fast: Handle<crate::material::NightLitMaterial>,
+    pub unit_night_fast: Handle<crate::material::NightLitMaterial>,
+    pub vertex_night_fast: Handle<crate::material::NightLitMaterial>,
 }
 
 /// 带浅色弹身与十字尾翼的投弹模型，长轴沿局部 +X。
@@ -224,13 +232,29 @@ impl FromWorld for WorldAssets {
         let terrain_defs = super::terrain_style::TerrainCatalog::load(&root)
             .unwrap_or_else(|e| panic!("{e}"))
             .types;
-        let (building_array_material, building_array_material_night, building_layers) =
-            super::buildings::array_materials(world, &root, &style);
+        let (
+            building_array_material,
+            building_array_material_fast,
+            building_array_material_night,
+            building_array_material_night_fast,
+            building_layers,
+        ) = super::buildings::array_materials(world, &root, &style);
+        let sky_noise = world
+            .resource_mut::<Assets<Image>>()
+            .add(crate::material::sky_noise_texture());
         let (sky_material_day, sky_material_night) = {
             let mut sky_materials = world.resource_mut::<Assets<crate::material::SkyMaterial>>();
             (
-                sky_materials.add(crate::material::SkyMaterial::day()),
-                sky_materials.add(crate::material::SkyMaterial::night()),
+                sky_materials.add(crate::material::SkyMaterial::day(sky_noise.clone())),
+                sky_materials.add(crate::material::SkyMaterial::night(sky_noise)),
+            )
+        };
+        let (water_night_fast, unit_night_fast, vertex_night_fast) = {
+            let mut night_mats = world.resource_mut::<Assets<crate::material::NightLitMaterial>>();
+            (
+                night_mats.add(crate::material::NightLitMaterial::water()),
+                night_mats.add(crate::material::NightLitMaterial::unit(true)),
+                night_mats.add(crate::material::NightLitMaterial::unit(false)),
             )
         };
         // ---- 材质 ----
@@ -489,7 +513,9 @@ impl FromWorld for WorldAssets {
             tree_broad,
             rock,
             building_array_material,
+            building_array_material_fast,
             building_array_material_night,
+            building_array_material_night_fast,
             building_layers,
             terrain_palette: style.terrain,
             terrain_defs,
@@ -510,6 +536,9 @@ impl FromWorld for WorldAssets {
             sky_mesh,
             sky_material_day,
             sky_material_night,
+            water_night_fast,
+            unit_night_fast,
+            vertex_night_fast,
         }
     }
 }
@@ -674,7 +703,7 @@ fn objective_material(side: usize, style: &crate::view::SideStyle) -> StandardMa
 }
 
 impl WorldAssets {
-    /// 按画质档位与昼夜模式取单位材质（白天保持原 unlit 烘焙材质，黑夜使用冷月光 PBR 材质）。
+    /// 按画质档位与昼夜模式取单位材质（白天保持原 unlit 烘焙材质，黑夜有阴影时使用冷月光 PBR 材质）。
     pub fn unit_material_for(
         &self,
         detail: crate::config::ModelDetail,
@@ -685,6 +714,18 @@ impl WorldAssets {
             (false, false) => &self.vertex_material,
             (true, true) => &self.unit_material_night,
             (false, true) => &self.vertex_material_night,
+        }
+    }
+
+    /// 黑夜无实时阴影时使用的轻量月光单位材质（~1/6 PBR 片元指令）。
+    pub fn unit_night_fast_for(
+        &self,
+        detail: crate::config::ModelDetail,
+    ) -> &Handle<crate::material::NightLitMaterial> {
+        if detail.is_optimized() {
+            &self.unit_night_fast
+        } else {
+            &self.vertex_night_fast
         }
     }
 

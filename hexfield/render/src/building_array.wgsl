@@ -1,6 +1,7 @@
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
     forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::view,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 }
@@ -78,6 +79,34 @@ fn fragment(
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr_input);
+    } else if night_params.z > 0.5 {
+        // 无阴影快速解析光照路径：跳过 1500 行通用 PBR 集群/探针/阴影循环，
+        // 直接按昼/夜双方向光与环境光计算漫反射（roughness 0.84~0.92 建筑视觉几乎无差）。
+        let n = normalize(in.world_normal);
+        let base_rgb = pbr_input.material.base_color.rgb;
+        if night_params.x > 0.5 {
+            let l_moon = normalize(vec3<f32>(-130.0, 155.0, 110.0));
+            let l_rim = normalize(vec3<f32>(155.0, 85.0, -135.0));
+            let ndl_moon = max(dot(n, l_moon), 0.0);
+            let ndl_rim = max(dot(n, l_rim), 0.0);
+            let hemi = 0.68 + 0.32 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+            let light = vec3<f32>(0.072, 0.132, 0.305) * hemi
+                + vec3<f32>(0.315, 0.540, 0.990) * ndl_moon
+                + vec3<f32>(0.042, 0.100, 0.248) * ndl_rim;
+            let emissive_lin = pbr_input.material.emissive.rgb * view.exposure;
+            out.color = vec4<f32>(base_rgb * light + emissive_lin, pbr_input.material.base_color.a);
+        } else {
+            // 白天双方向光（暖阳 + 冷补光 + 天光环境光，与 world/mod.rs 精确对齐）。
+            let l_sun = normalize(vec3<f32>(120.0, 200.0, 90.0));
+            let l_fill = normalize(vec3<f32>(-150.0, 90.0, -120.0));
+            let ndl_sun = max(dot(n, l_sun), 0.0);
+            let ndl_fill = max(dot(n, l_fill), 0.0);
+            let hemi = 0.82 + 0.18 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+            let light = vec3<f32>(0.36, 0.42, 0.49) * hemi
+                + vec3<f32>(0.99, 0.86, 0.67) * ndl_sun
+                + vec3<f32>(0.04, 0.08, 0.16) * ndl_fill;
+            out.color = vec4<f32>(base_rgb * light, pbr_input.material.base_color.a);
+        }
     } else {
         out.color = pbr_input.material.base_color;
     }

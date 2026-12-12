@@ -41,6 +41,30 @@ impl MeshBuilder {
         self.bake_light = bake;
     }
 
+    /// 将黑夜冷月光 + 钢蓝轮廓补光 + 半球天光 + 微弱自发光保底烘焙到当前全部顶点色中。
+    /// 与 `NightLitMaterial::terrain()` 数学逐项等价（无视角相关高光），使无阴影黑夜地表/林木
+    /// 可直接复用极轻 `unlit` 渲染管线，省去 85% 屏幕像素的逐片元光照与管线切换开销。
+    pub fn bake_night_moonlight(&mut self, base_color: Color, emissive: [f32; 3]) {
+        let l_moon = Vec3::new(-130.0, 155.0, 110.0).normalize();
+        let l_rim = Vec3::new(155.0, 85.0, -135.0).normalize();
+        let base = base_color.to_linear();
+        let br = base.red;
+        let bg = base.green;
+        let bb = base.blue;
+        for (n_arr, col) in self.nor.iter().zip(self.col.iter_mut()) {
+            let n = Vec3::from_array(*n_arr).normalize_or_zero();
+            let ndl_moon = n.dot(l_moon).max(0.0);
+            let ndl_rim = n.dot(l_rim).max(0.0);
+            let hemi = 0.68 + 0.32 * (n.y * 0.5 + 0.5).clamp(0.0, 1.0);
+            let lr = 0.072 * hemi + 0.315 * ndl_moon + 0.042 * ndl_rim;
+            let lg = 0.132 * hemi + 0.540 * ndl_moon + 0.100 * ndl_rim;
+            let lb = 0.305 * hemi + 0.990 * ndl_moon + 0.248 * ndl_rim;
+            col[0] = col[0] * br * lr + emissive[0];
+            col[1] = col[1] * bg * lg + emissive[1];
+            col[2] = col[2] * bb * lb + emissive[2];
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.idx.is_empty()
     }

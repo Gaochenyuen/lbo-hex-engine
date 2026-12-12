@@ -74,8 +74,19 @@ impl Plugin for WorldPlugin {
             "../sky.wgsl",
             Shader::from_wgsl
         );
+        load_internal_asset!(
+            app,
+            crate::material::NIGHT_LIT_SHADER_HANDLE,
+            "../night_lit.wgsl",
+            Shader::from_wgsl
+        );
         app.add_plugins(MaterialPlugin::<crate::material::BuildingArrayMaterial>::default())
             .add_plugins(MaterialPlugin::<crate::material::SkyMaterial> {
+                prepass_enabled: false,
+                shadows_enabled: false,
+                ..default()
+            })
+            .add_plugins(MaterialPlugin::<crate::material::NightLitMaterial> {
                 prepass_enabled: false,
                 shadows_enabled: false,
                 ..default()
@@ -186,7 +197,8 @@ fn ensure_world(
     } else {
         Color::srgb_u8(126, 158, 188)
     }));
-    // 程序化天空穹顶（单三角形反向 Z 远平面 + GPU Early-Z，含太阳/月亮、动态白云与夜间繁星）。
+    // 程序化天空穹顶（单三角形反向 Z 远平面 + Transparent3d 极远排序 + Early-Z，
+    // 确保严格在不透明地表/建筑/兵模之后、半透明烟幕之前绘制，前景覆盖像素 0 片元开销）。
     commands.spawn((
         Mesh3d(assets.sky_mesh.clone()),
         MeshMaterial3d(if night {
@@ -194,7 +206,7 @@ fn ensure_world(
         } else {
             assets.sky_material_day.clone()
         }),
-        Transform::IDENTITY,
+        Transform::from_xyz(0.0, -500_000.0, 0.0),
         bevy::render::view::NoFrustumCulling,
         bevy::pbr::NotShadowCaster,
         bevy::pbr::NotShadowReceiver,
@@ -297,6 +309,7 @@ fn ensure_world(
         view.scene_revision,
         &view.map,
         &view.keypoints,
+        cfg.shadows,
         &assets,
         &mut meshes,
     );

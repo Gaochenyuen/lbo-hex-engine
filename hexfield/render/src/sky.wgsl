@@ -10,6 +10,8 @@
 @group(2) @binding(2) var<uniform> sky_zenith_color: vec4<f32>;
 @group(2) @binding(3) var<uniform> sky_horizon_color: vec4<f32>;
 @group(2) @binding(4) var<uniform> sky_nadir_color: vec4<f32>;
+@group(2) @binding(5) var sky_noise_tex: texture_2d<f32>;
+@group(2) @binding(6) var sky_noise_sampler: sampler;
 
 struct SkyVertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -29,19 +31,10 @@ fn vertex(
     return out;
 }
 
-/// 确定性整数 PCG 哈希：完全避免浮点 `fract` 在不同 GPU 驱动（尤其是 NVIDIA SPIR-V 优化器）下的
-/// 精度漂移与晶格折痕，保证 NVIDIA / AMD / Intel / Apple Metal 画面一致顺滑。
 fn pcg_u32(v_in: u32) -> u32 {
     let state = v_in * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
     return (word >> 22u) ^ word;
-}
-
-fn hash21_i(p: vec2<i32>) -> f32 {
-    let ux = bitcast<u32>(p.x);
-    let uy = bitcast<u32>(p.y);
-    let h = pcg_u32(ux ^ pcg_u32(uy + 0x9e3779b9u));
-    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 fn hash33_i(p: vec3<i32>) -> vec3<f32> {
@@ -57,45 +50,6 @@ fn hash33_i(p: vec3<i32>) -> vec3<f32> {
         f32(h1 & 0x00ffffffu) * scale,
         f32(h2 & 0x00ffffffu) * scale,
     );
-}
-
-fn value_noise(p: vec2<f32>) -> f32 {
-    let fl = floor(p);
-    let i = vec2<i32>(fl);
-    let f = p - fl;
-    // C2 连续五次插值（Perlin quintic），彻底消除大尺度噪声网格折痕与多边形感。
-    let u = f * f * f * (f * (f * 6.0 - vec2<f32>(15.0)) + vec2<f32>(10.0));
-    let a = hash21_i(i);
-    let b = hash21_i(i + vec2<i32>(1, 0));
-    let c = hash21_i(i + vec2<i32>(0, 1));
-    let d = hash21_i(i + vec2<i32>(1, 1));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-fn fbm5(p_in: vec2<f32>) -> f32 {
-    var p = p_in;
-    var sum = 0.0;
-    var amp = 0.50;
-    let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
-    for (var i = 0; i < 5; i = i + 1) {
-        sum += amp * value_noise(p);
-        p = rot * p * 2.03 + vec2<f32>(17.3, 9.2);
-        amp *= 0.50;
-    }
-    return sum;
-}
-
-fn fbm3(p_in: vec2<f32>) -> f32 {
-    var p = p_in;
-    var sum = 0.0;
-    var amp = 0.54;
-    let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
-    for (var i = 0; i < 3; i = i + 1) {
-        sum += amp * value_noise(p);
-        p = rot * p * 2.05 + vec2<f32>(11.7, 5.1);
-        amp *= 0.50;
-    }
-    return sum;
 }
 
 /// 球面星场单层（基于 3D 体素网格，无极点畸变与接缝）。
@@ -206,7 +160,7 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
                 let s2 = star_layer(dir, 152.0, 0.875, 0.32, 1.35, t * 0.85 + 11.0);
                 stars = (s1 + s2) * star_fade * star_strength;
             }
-            // 月亮本体：带月海明暗纹理、微盈凸月明暗交界与临边昏暗
+            // 月亮本体：带月海明暗纹理（复用预烘焙噪声纹理）、微盈凸月明暗交界与临边昏暗
             if theta < disc_radius * 1.35 {
                 let up_ref = vec3<f32>(0.0, 1.0, 0.0);
                 let moon_right = normalize(cross(up_ref, cel_dir));
@@ -216,8 +170,13 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
                 let disc = 1.0 - smoothstep(0.92, 1.04, sqrt(r2));
                 if disc > 0.001 {
                     let nz = sqrt(max(1.0 - r2, 0.0));
-                    let maria_n = fbm3(local_xy * 2.15 + vec2<f32>(2.4, -1.3));
-                    let maria = mix(0.60, 1.05, smoothstep(0.32, 0.68, maria_n));
+                    let maria_n = textureSampleLevel(
+                        sky_noise_tex,
+                        sky_noise_sampler,
+                        local_xy * 0.34 + vec2<f32>(0.42, 0.27),
+                        0.0,
+                    ).r;
+                    let maria = mix(0.56, 1.06, smoothstep(0.28, 0.72, maria_n));
                     let limb = 0.78 + 0.22 * nz;
                     let phase_lit = smoothstep(-0.82, -0.35, local_xy.x * 0.78 + nz * 0.58);
                     let moon_surface = maria * limb * mix(0.18, 1.0, phase_lit);
@@ -227,38 +186,51 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    // ---- 4. 曲面双层程序化云层（蓬松立体积云 + 高空丝状卷云） ----
+    // ---- 4. 曲面双层云层（4 次硬件纹理采样替代 23 阶过程噪声，受限核显提速 ~15×） ----
     var cloud_alpha = 0.0;
     var cloud_color = vec3<f32>(0.0);
     if dir.y > 0.004 && cloud_cover > 0.01 {
         let h_fade = smoothstep(0.006, 0.085, dir.y);
+        // 远景自动抬高 mip 级别，地平线处平滑无闪烁
+        let mip_bias = (1.0 - smoothstep(0.01, 0.22, dir.y)) * 2.5;
 
         // 4a. 高空轻盈卷云（风向拉伸）
-        let uv_high = cloud_dome_uv(dir, 5.2) * vec2<f32>(0.24, 0.56)
-            + vec2<f32>(t * 0.022, -t * 0.011);
-        let warp_h = fbm3(uv_high * 0.75 + vec2<f32>(4.1, 2.7)) * 0.55;
-        let cirrus_raw = fbm3(uv_high + vec2<f32>(warp_h, -warp_h * 0.6));
-        let cirrus_d = smoothstep(0.55, 0.80, cirrus_raw) * 0.42 * cloud_cover * h_fade;
+        let uv_high = cloud_dome_uv(dir, 5.2) * vec2<f32>(0.038, 0.092)
+            + vec2<f32>(0.15 + t * 0.0038, 0.22 - t * 0.0018);
+        let h_sample = textureSampleLevel(sky_noise_tex, sky_noise_sampler, uv_high, mip_bias);
+        let cirrus_raw = textureSampleLevel(
+            sky_noise_tex,
+            sky_noise_sampler,
+            uv_high + (h_sample.ba - vec2<f32>(0.5)) * 0.14,
+            mip_bias,
+        ).r;
+        let cirrus_d = smoothstep(0.54, 0.80, cirrus_raw) * 0.40 * cloud_cover * h_fade;
 
-        // 4b. 低层蓬松立体积云（较高频率 + 域扭曲 + 方向性受光/云底阴影 + 银边散射）
-        let uv_low = cloud_dome_uv(dir, 2.6) * 0.44
-            + vec2<f32>(2.8 + t * 0.042, 1.6 + t * 0.018);
-        let warp_l = vec2<f32>(
-            fbm3(uv_low * 0.65 + vec2<f32>(1.7, 9.2)),
-            fbm3(uv_low * 0.65 + vec2<f32>(8.3, 2.8)),
-        );
-        let p_low = uv_low + (warp_l - vec2<f32>(0.5)) * 0.92;
-        let cumulus_raw = fbm5(p_low);
-        // 叠加一阶蓬松团簇包络，使云朵呈自然分团的棉絮状而非均匀薄雾
-        let cluster = fbm3(p_low * 0.42 + vec2<f32>(-3.2, 6.4));
-        let cumulus_shape = cumulus_raw * 0.72 + cluster * 0.34;
+        // 4b. 低层蓬松立体积云（域扭曲 + 团簇包络 + 朝向天体受光采样 + 银边散射）
+        let uv_low = cloud_dome_uv(dir, 2.6) * 0.068
+            + vec2<f32>(0.38 + t * 0.0065, 0.21 + t * 0.0028);
+        let warp_l = textureSampleLevel(
+            sky_noise_tex,
+            sky_noise_sampler,
+            uv_low * 0.65 + vec2<f32>(0.17, 0.43),
+            mip_bias,
+        ).ba;
+        let p_low = uv_low + (warp_l - vec2<f32>(0.5)) * 0.16;
+        let c_sample = textureSampleLevel(sky_noise_tex, sky_noise_sampler, p_low, mip_bias);
+        let cumulus_raw = c_sample.r;
+        let cluster = c_sample.g;
+        let cumulus_shape = cumulus_raw * 0.66 + cluster * 0.38;
         let thr_lo = mix(0.60, 0.48, clamp(cloud_cover, 0.0, 1.2));
         let cumulus_d = smoothstep(thr_lo, thr_lo + 0.22, cumulus_shape) * h_fade;
 
-        // 沿天体方向偏移采样，塑造鲜明的明亮云顶与柔和蓝灰云底
-        let light_step = normalize(cel_dir.xz + vec2<f32>(1e-4, 0.0)) * 0.28;
-        let lit_sample = fbm3(p_low + light_step);
-        let sun_facing = clamp((cumulus_raw - lit_sample) * 3.4 + 0.54, 0.0, 1.0);
+        let light_step = normalize(cel_dir.xz + vec2<f32>(1e-4, 0.0)) * 0.042;
+        let lit_sample = textureSampleLevel(
+            sky_noise_tex,
+            sky_noise_sampler,
+            p_low + light_step,
+            mip_bias,
+        ).r;
+        let sun_facing = clamp((cumulus_raw - lit_sample) * 3.8 + 0.55, 0.0, 1.0);
         let silver_lining = pow(cel_pos, 8.0) * (1.0 - cumulus_d * 0.50);
 
         if !is_night {

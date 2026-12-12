@@ -82,7 +82,7 @@ fn spawn_diorama(
     commands.spawn((
         Mesh3d(assets.sky_mesh.clone()),
         MeshMaterial3d(assets.sky_material_day.clone()),
-        Transform::IDENTITY,
+        Transform::from_xyz(0.0, -500_000.0, 0.0),
         bevy::render::view::NoFrustumCulling,
         bevy::pbr::NotShadowCaster,
         bevy::pbr::NotShadowReceiver,

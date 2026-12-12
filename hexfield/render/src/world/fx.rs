@@ -344,6 +344,7 @@ pub fn process_visuals(
                             motion: Motion::Aim,
                             mode: vis.fire_mode,
                             coarse: false,
+                            far: vis.infantry.far,
                         };
                         let model = cache.get_lod(
                             &registry,

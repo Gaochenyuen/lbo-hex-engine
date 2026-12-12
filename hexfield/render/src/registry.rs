@@ -156,6 +156,8 @@ pub struct InfantryState {
     pub motion: Motion,
     pub mode: WeaponMode,
     pub coarse: bool,
+    /// 远距（>135m，优化/低模档）超轻量风格化士兵网格，替代 2,403 面/人的 `lod_` 雕塑。
+    pub far: bool,
 }
 
 /* ------------------------------------------------------------------ */
@@ -334,8 +336,10 @@ impl ModelCache {
         {
             return true;
         }
-        infantry.coarse = registry.is_foot(name)
-            && (detail == ModelDetail::Low || (detail.is_optimized() && !near));
+        let is_foot = registry.is_foot(name);
+        infantry.far = is_foot && detail != ModelDetail::High && infantry.far;
+        infantry.coarse = is_foot
+            && (infantry.far || detail == ModelDetail::Low || (detail.is_optimized() && !near));
         self.cache.contains_key(&(
             name.to_owned(),
             side,
@@ -403,8 +407,10 @@ impl ModelCache {
             }
         }
         let mut infantry = infantry;
-        infantry.coarse = registry.is_foot(name)
-            && (detail == ModelDetail::Low || (detail.is_optimized() && !near));
+        let is_foot = registry.is_foot(name);
+        infantry.far = is_foot && detail != ModelDetail::High && infantry.far;
+        infantry.coarse = is_foot
+            && (infantry.far || detail == ModelDetail::Low || (detail.is_optimized() && !near));
         let key = (
             name.to_owned(),
             side,

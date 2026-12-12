@@ -24,12 +24,14 @@ pub(super) use super::building_style as art;
 /// 默认建筑外观键。
 pub const DEFAULT_KIND: &str = "residential";
 
-/// 构建白天与黑夜两套纹理数组 PBR 材质，及 `kind → [wall_a, wall_b, roof_a, roof_b]` 层号表。
+/// 构建白天与黑夜（含无阴影快速解析版）纹理数组材质，及 `kind → [wall_a, wall_b, roof_a, roof_b]` 层号表。
 pub(super) fn array_materials(
     world: &mut World,
     root: &std::path::Path,
     style: &art::Style,
 ) -> (
+    Handle<BuildingArrayMaterial>,
+    Handle<BuildingArrayMaterial>,
     Handle<BuildingArrayMaterial>,
     Handle<BuildingArrayMaterial>,
     BTreeMap<String, [u32; 4]>,
@@ -62,6 +64,18 @@ pub(super) fn array_materials(
             night_params: Vec4::ZERO,
         },
     });
+    // 白天无阴影快速解析光照材质（unlit=true 跳过通用 PBR，z=1.0 启用内置双方向光漫反射）。
+    let day_fast = mats.add(ExtendedMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            ..default()
+        },
+        extension: BuildingArrayExt {
+            textures: array_image.clone(),
+            night_params: Vec4::new(0.0, 0.0, 1.0, 0.0),
+        },
+    });
     // 黑夜建筑材质：冷月光反射略降粗糙度以勾勒屋顶与立面轮廓，并启用外墙稀疏暖色窗灯。
     let night = mats.add(ExtendedMaterial {
         base: StandardMaterial {
@@ -71,11 +85,23 @@ pub(super) fn array_materials(
             ..default()
         },
         extension: BuildingArrayExt {
+            textures: array_image.clone(),
+            night_params: Vec4::new(1.0, 0.95, 0.0, 0.0),
+        },
+    });
+    // 黑夜无阴影快速解析光照材质（保留完整冷月光 + 稀疏暖色窗灯，跳过通用 PBR）。
+    let night_fast = mats.add(ExtendedMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgb(0.88, 0.94, 1.0),
+            unlit: true,
+            ..default()
+        },
+        extension: BuildingArrayExt {
             textures: array_image,
             night_params: Vec4::new(1.0, 0.95, 1.0, 0.0),
         },
     });
-    (day, night, layers)
+    (day, day_fast, night, night_fast, layers)
 }
 
 /// 各类建筑的屋顶高度（米）。未知键按默认居民楼处理。
@@ -267,6 +293,7 @@ pub(super) fn spawn(
     parent: Entity,
     map: &MapView,
     cache: &TerrainCache,
+    shadows: bool,
     assets: &super::assets::WorldAssets,
     meshes: &mut Assets<Mesh>,
 ) {
@@ -342,10 +369,11 @@ pub(super) fn spawn(
         }
     }
 
-    let material = if map.night {
-        assets.building_array_material_night.clone()
-    } else {
-        assets.building_array_material.clone()
+    let material = match (map.night, shadows) {
+        (true, false) => assets.building_array_material_night_fast.clone(),
+        (true, true) => assets.building_array_material_night.clone(),
+        (false, false) => assets.building_array_material_fast.clone(),
+        (false, true) => assets.building_array_material.clone(),
     };
     for ((chunk_col, chunk_row), surface) in chunks {
         if surface.is_empty() {

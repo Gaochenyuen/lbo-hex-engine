@@ -4,14 +4,18 @@
 //! 只需插入 [`crate::ViewFrame`] / [`EngineConfig`] / [`crate::config::AssetRoot`]
 //! 并添加 [`EnginePlugin`]（见 lib.rs 文档）。
 
+use crate::camera::CameraRig;
 use crate::config::{
     resolve_assets_dir, AppState, AssetRoot, EngineConfig, MenuError, ModelDetail, MsaaLevel,
     PointerState, RenderTargetImage,
 };
+use crate::ViewFrame;
 use bevy::app::TaskPoolThreadAssignmentPolicy;
 use bevy::ecs::schedule::ExecutorKind;
 use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig};
 use bevy::gizmos::AppGizmoBuilder;
+use bevy::input::keyboard::KeyboardInput;
+use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy::render::view::RenderLayers;
@@ -19,7 +23,7 @@ use bevy::render::{Render, RenderApp};
 use bevy::window::WindowResolution;
 use bevy::winit::{UpdateMode, WinitSettings};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 引擎总插件：相机 + 世界 + 输入 + 声明式 UI 套件 +（可选）内置军事模型包。
 pub struct EnginePlugin;
@@ -27,6 +31,7 @@ pub struct EnginePlugin;
 impl Plugin for EnginePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EngineConfig>()
+            .init_resource::<ThermalGovernor>()
             .init_resource::<PointerState>()
             .init_resource::<crate::config::ModalState>()
             .init_resource::<MenuError>()
@@ -50,6 +55,99 @@ impl Plugin for EnginePlugin {
             );
         #[cfg(feature = "military-models")]
         app.add_plugins(crate::world::models::MilitaryModelsPlugin);
+    }
+}
+
+/// 温控与低功耗治理状态（面向受限核显与严苛限热笔记本）。
+///
+/// 1. **空闲降温节流**：在回合制思考阶段（无键鼠输入、镜头静止、无战斗/移动/空袭动画），
+///    超过 `2.5s` 自动降为 `30 FPS`，超过 `10s` 降为 `20 FPS`，令 CPU+核显共享封装功耗
+///    大幅下降以主动散热；一旦出现任何鼠标/键盘输入、视角移动或动画播放，当帧零延迟恢复满帧（如 60 FPS）。
+/// 2. **热降频自适应 LOD 保护**：监测活跃帧真实计算耗时（不含帧率上限休眠），
+///    若设备因严苛温控墙导致持续活跃帧耗时 > 18.0ms，自动平缓收缩步兵远景 LOD 距离系数
+///    （`1.0 -> 0.60`），释放几何与光栅压力；帧耗时回到 < 13.0ms 后平缓恢复。
+#[derive(Resource, Debug, Clone)]
+pub struct ThermalGovernor {
+    /// 是否启用空闲降温降帧（核显/软渲染默认开启；`HEXFIELD_THERMAL_SAVE=0|1` 可覆写）。
+    pub idle_cooling_enabled: bool,
+    /// 当前是否处于受限硬件环境（核显 / 虚拟 GPU / 软件渲染）。
+    pub constrained_device: bool,
+    /// 最近一次交互/动画活跃时间。
+    pub last_activity: Instant,
+    last_revision: u64,
+    last_scene_revision: u64,
+    /// 当前生效的帧率上限（0 = 不限；空闲时低于 `cfg.fps_cap`）。
+    pub effective_fps_cap: u32,
+    /// 动态 LOD 距离缩放系数（`0.60..=1.0`，1.0 为默认满距离）。
+    pub lod_scale: f32,
+    /// 活跃帧真实耗时指数滑动平均（ms，不含 sleep）。
+    active_ms_ema: f32,
+    hot_secs: f32,
+    cool_secs: f32,
+    warmup_frames: u32,
+}
+
+impl Default for ThermalGovernor {
+    fn default() -> Self {
+        Self {
+            idle_cooling_enabled: false,
+            constrained_device: false,
+            last_activity: Instant::now(),
+            last_revision: u64::MAX,
+            last_scene_revision: u64::MAX,
+            effective_fps_cap: 0,
+            lod_scale: 1.0,
+            active_ms_ema: 8.0,
+            hot_secs: 0.0,
+            cool_secs: 0.0,
+            warmup_frames: 30,
+        }
+    }
+}
+
+impl ThermalGovernor {
+    /// 根据空闲时长计算当前生效的帧率上限。
+    pub fn compute_effective_fps_cap(&self, base_cap: u32, idle_secs: f32) -> u32 {
+        if !self.idle_cooling_enabled {
+            return base_cap;
+        }
+        let active_cap = if base_cap == 0 { 60 } else { base_cap };
+        if idle_secs >= 10.0 {
+            active_cap.min(20)
+        } else if idle_secs >= 2.5 {
+            active_cap.min(30)
+        } else {
+            base_cap
+        }
+    }
+
+    /// 按活跃帧耗时平滑调节步兵远景 LOD 距离系数，抵御硬件严苛温控降频。
+    pub fn update_thermal_lod(&mut self, active_ms: f32, dt: f32, is_idle_throttled: bool) {
+        if self.warmup_frames > 0 {
+            self.warmup_frames -= 1;
+            return;
+        }
+        if is_idle_throttled || !active_ms.is_finite() || active_ms <= 0.0 || dt <= 0.0 {
+            return;
+        }
+        let alpha = (dt * 2.5).clamp(0.02, 0.25);
+        self.active_ms_ema += (active_ms.min(80.0) - self.active_ms_ema) * alpha;
+        if self.active_ms_ema > 18.0 {
+            self.cool_secs = 0.0;
+            self.hot_secs += dt;
+            if self.hot_secs >= 1.5 {
+                self.lod_scale = (self.lod_scale - dt * 0.12).max(0.60);
+            }
+        } else if self.active_ms_ema < 13.0 {
+            self.hot_secs = 0.0;
+            self.cool_secs += dt;
+            if self.cool_secs >= 4.0 {
+                self.lod_scale = (self.lod_scale + dt * 0.08).min(1.0);
+            }
+        } else {
+            self.hot_secs = (self.hot_secs - dt * 0.5).max(0.0);
+            self.cool_secs = (self.cool_secs - dt * 0.5).max(0.0);
+        }
     }
 }
 
@@ -181,7 +279,7 @@ pub fn window(cfg: EngineConfig, assets: Option<PathBuf>, overrides: QualityOver
         .add_plugins(EnginePlugin)
         .init_resource::<FrameCapState>()
         .add_systems(Startup, apply_integrated_gpu_defaults)
-        .add_systems(Last, cap_frame_rate);
+        .add_systems(Last, (update_thermal_governor, cap_frame_rate).chain());
     configure_low_cpu_schedules(&mut app);
     if cfg.perf_debug {
         app.add_plugins(crate::perf::PerfDebugPlugin);
@@ -194,13 +292,29 @@ pub fn window(cfg: EngineConfig, assets: Option<PathBuf>, overrides: QualityOver
 /// 显式 overrides 尊重用户选择；`HEXFIELD_AUTO_QUALITY=0` 可整体关闭自动档位。
 fn apply_integrated_gpu_defaults(
     mut cfg: ResMut<EngineConfig>,
+    mut governor: ResMut<ThermalGovernor>,
     overrides: Option<Res<QualityOverrides>>,
     adapter: Option<Res<RenderAdapterInfo>>,
 ) {
+    let adapter_info = adapter.as_deref();
+    let constrained = adapter_info.is_some_and(|a| {
+        let device_type = format!("{:?}", a.device_type);
+        is_known_integrated_gpu(&a.name, &device_type)
+    });
+    governor.constrained_device = constrained;
+    governor.idle_cooling_enabled = match std::env::var("HEXFIELD_THERMAL_SAVE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => constrained,
+    };
+    if governor.idle_cooling_enabled {
+        info!("已启用受限设备温控保护（空闲降温 30/20 FPS + 动态 LOD）");
+    }
+
     if std::env::var("HEXFIELD_AUTO_QUALITY").as_deref() == Ok("0") {
         return;
     }
-    let Some(adapter) = adapter else {
+    let Some(adapter) = adapter_info else {
         return;
     };
     let overrides = overrides.map(|o| *o).unwrap_or_default();
@@ -218,7 +332,7 @@ fn apply_integrated_gpu_defaults(
             })
         });
         info!(
-            "检测到集成显卡（{}），自动采用轻量画质：{}",
+            "检测到受限/集成显卡（{}），自动采用轻量画质：{}",
             adapter.name, summary
         );
     }
@@ -252,18 +366,108 @@ pub fn apply_auto_quality(
 
 #[derive(Resource, Default)]
 struct FrameCapState {
-    last: Option<std::time::Instant>,
+    last: Option<Instant>,
+    last_work_ms: f32,
 }
 
-/// 可选的帧率上限。`fps_cap = 0` 关闭；使用无漂移截止时间避免系统定时器抖动拉低实际帧率。
-fn cap_frame_rate(cfg: Res<EngineConfig>, mut state: ResMut<FrameCapState>) {
-    let cap = cfg.fps_cap;
+#[allow(clippy::too_many_arguments)]
+fn update_thermal_governor(
+    time: Res<Time>,
+    cfg: Res<EngineConfig>,
+    cap_state: Res<FrameCapState>,
+    mut governor: ResMut<ThermalGovernor>,
+    frame: Option<Res<ViewFrame>>,
+    rig: Option<Res<CameraRig>>,
+    mut mouse_motion: EventReader<MouseMotion>,
+    mut mouse_wheel: EventReader<MouseWheel>,
+    mut mouse_button: EventReader<MouseButtonInput>,
+    mut keyboard: EventReader<KeyboardInput>,
+    active_fx: Query<
+        (),
+        Or<(
+            With<crate::world::units::MoveAnim>,
+            With<crate::world::fx::Tracer>,
+            With<crate::world::fx::Projectile>,
+            With<crate::world::fx::Explosion>,
+            With<crate::world::fx::SmokePuff>,
+            With<crate::world::support::StrikeShell>,
+            With<crate::world::support::Jet>,
+            With<crate::world::support::AaMissile>,
+            With<crate::world::support::Bomb>,
+        )>,
+    >,
+) {
+    let now = Instant::now();
+    let has_mouse_motion = mouse_motion.read().count() > 0;
+    let has_mouse_wheel = mouse_wheel.read().count() > 0;
+    let has_mouse_button = mouse_button.read().count() > 0;
+    let has_keyboard = keyboard.read().count() > 0;
+    let mut active = has_mouse_motion
+        || has_mouse_wheel
+        || has_mouse_button
+        || has_keyboard
+        || !active_fx.is_empty();
+
+    if let Some(frame) = frame {
+        if frame.view.scene_revision != governor.last_scene_revision {
+            governor.last_scene_revision = frame.view.scene_revision;
+            governor.last_revision = frame.view.revision;
+            governor.warmup_frames = 30;
+            active = true;
+        } else if frame.view.revision != governor.last_revision {
+            governor.last_revision = frame.view.revision;
+            active = true;
+        }
+    }
+    if let Some(rig) = rig {
+        let cam_moving = (rig.focus - rig.target_focus).length_squared() > 1e-4
+            || (rig.distance - rig.target_distance).abs() > 1e-3
+            || (rig.yaw - rig.target_yaw).abs() > 1e-4
+            || (rig.pitch - rig.target_pitch).abs() > 1e-4
+            || rig.shake > 1e-4;
+        if cam_moving {
+            active = true;
+        }
+    }
+
+    if active {
+        governor.last_activity = now;
+    }
+    let idle_secs = now.saturating_duration_since(governor.last_activity).as_secs_f32();
+    let effective_cap = governor.compute_effective_fps_cap(cfg.fps_cap, idle_secs);
+    governor.effective_fps_cap = effective_cap;
+
+    let is_idle_throttled = governor.idle_cooling_enabled && idle_secs >= 2.5;
+    if governor.constrained_device || cfg.model_detail.is_optimized() {
+        governor.update_thermal_lod(cap_state.last_work_ms, time.delta_secs(), is_idle_throttled);
+    }
+}
+
+/// 可选的帧率上限（结合温控空闲降温节流）。`fps_cap = 0` 且未触发空闲降温时关闭；
+/// 使用无漂移截止时间避免系统定时器抖动拉低实际帧率，并精确记录不含 sleep 的单帧真实耗时。
+fn cap_frame_rate(
+    cfg: Res<EngineConfig>,
+    governor: Option<Res<ThermalGovernor>>,
+    mut state: ResMut<FrameCapState>,
+) {
+    let now = Instant::now();
+    if let Some(last) = state.last {
+        state.last_work_ms = now.saturating_duration_since(last).as_secs_f32() * 1000.0;
+    }
+    let cap = governor
+        .map(|g| {
+            if g.idle_cooling_enabled {
+                g.effective_fps_cap
+            } else {
+                cfg.fps_cap
+            }
+        })
+        .unwrap_or(cfg.fps_cap);
     if cap == 0 {
-        state.last = Some(std::time::Instant::now());
+        state.last = Some(now);
         return;
     }
-    let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(cap));
-    let now = std::time::Instant::now();
+    let interval = Duration::from_secs_f64(1.0 / f64::from(cap));
     if let Some(last) = state.last {
         let target = last + interval;
         if target > now {
@@ -277,8 +481,17 @@ fn cap_frame_rate(cfg: Res<EngineConfig>, mut state: ResMut<FrameCapState>) {
 
 fn is_known_integrated_gpu(name: &str, device_type: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if device_type == "VirtualGpu" || device_type == "Cpu" {
+        return true;
+    }
     device_type == "IntegratedGpu"
-        && (name.contains("intel") || name.contains("amd") || name.contains("radeon"))
+        && !name.contains("apple")
+        && (name.contains("intel")
+            || name.contains("amd")
+            || name.contains("radeon")
+            || name.contains("vega")
+            || name.contains("adreno")
+            || name.contains("mali"))
 }
 
 /// 战场 Gizmos 仅由 3D 相机（默认包含所有层）渲染；UI 相机在第 0 层。
@@ -346,5 +559,46 @@ mod tests {
         assert!(changes.is_empty());
         assert_eq!(explicit.model_detail, ModelDetail::High);
         assert_eq!(explicit.msaa, MsaaLevel::X4);
+    }
+
+    #[test]
+    fn detects_virtual_and_software_renderers_as_constrained() {
+        assert!(is_known_integrated_gpu(
+            "llvmpipe (LLVM 19.1.7, 256 bits)",
+            "Cpu"
+        ));
+        assert!(is_known_integrated_gpu("VirtIO-GPU Venus", "VirtualGpu"));
+        assert!(is_known_integrated_gpu(
+            "Qualcomm Adreno X1-85",
+            "IntegratedGpu"
+        ));
+    }
+
+    #[test]
+    fn thermal_governor_cools_on_idle_and_adapts_lod_under_throttle() {
+        let mut gov = super::ThermalGovernor {
+            idle_cooling_enabled: true,
+            constrained_device: true,
+            warmup_frames: 0,
+            ..Default::default()
+        };
+        assert_eq!(gov.compute_effective_fps_cap(60, 0.0), 60);
+        assert_eq!(gov.compute_effective_fps_cap(60, 2.4), 60);
+        assert_eq!(gov.compute_effective_fps_cap(60, 3.0), 30);
+        assert_eq!(gov.compute_effective_fps_cap(60, 11.0), 20);
+        // 低于 30 的手动上限保持更低值
+        assert_eq!(gov.compute_effective_fps_cap(25, 3.0), 25);
+
+        // 模拟严苛温控降频（持续 25ms 活跃帧）：应平滑收缩 lod_scale
+        for _ in 0..120 {
+            gov.update_thermal_lod(25.0, 0.05, false);
+        }
+        assert!(gov.lod_scale < 0.85 && gov.lod_scale >= 0.60);
+
+        // 散热恢复后（持续 8ms 活跃帧）：应平滑恢复到 1.0
+        for _ in 0..300 {
+            gov.update_thermal_lod(8.0, 0.05, false);
+        }
+        assert!((gov.lod_scale - 1.0).abs() < 1e-4);
     }
 }

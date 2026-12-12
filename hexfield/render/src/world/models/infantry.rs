@@ -290,6 +290,90 @@ fn cyl_rot(
     mb.cylinder_axis(Vec3::new(x, y, z), rt, rb, h, seg, rot, color);
 }
 
+/// 远距超轻量风格化士兵（~48 三角形/人，相对 2,403 面的 `lod_` 雕塑减少 ~50× 面数）：
+/// 保留美/俄迷彩与头盔色调、站/蹲/卧三种姿态高度与步枪/发射筒剪影，135m+ 俯视下观感无缝衔接。
+fn push_far_soldier(
+    mb: &mut MeshBuilder,
+    faction: ModelFaction,
+    pose: &str,
+    weapon: &str,
+    base: Vec3,
+    yaw: f32,
+) -> Vec3 {
+    let (uniform, vest, helmet, gun, tube) = match faction {
+        ModelFaction::Us => (
+            Color::srgb_u8(116, 111, 88),
+            Color::srgb_u8(138, 126, 94),
+            Color::srgb_u8(94, 91, 74),
+            Color::srgb_u8(46, 49, 52),
+            Color::srgb_u8(78, 90, 62),
+        ),
+        ModelFaction::Ru => (
+            Color::srgb_u8(66, 80, 58),
+            Color::srgb_u8(56, 68, 50),
+            Color::srgb_u8(54, 67, 48),
+            Color::srgb_u8(40, 44, 48),
+            Color::srgb_u8(64, 78, 54),
+        ),
+    };
+    let rot = Quat::from_rotation_y(yaw);
+    let place = |local: Vec3| base + rot * local;
+    let is_heavy = matches!(weapon, "tube" | "guided" | "aa" | "packed_mortar");
+    let is_long = matches!(weapon, "scope" | "mg" | "agl");
+
+    if pose == "prone" {
+        // 卧姿：沿 +X 俯卧，保留低矮剪影与狙击步枪轮廓
+        mb.box_rot(place(Vec3::new(-0.42, 0.14, 0.0)), Vec3::new(0.76, 0.22, 0.36), rot, uniform);
+        mb.box_rot(place(Vec3::new(0.22, 0.18, 0.0)), Vec3::new(0.54, 0.26, 0.42), rot, vest);
+        mb.box_rot(place(Vec3::new(0.58, 0.27, 0.0)), Vec3::new(0.24, 0.24, 0.24), rot, helmet);
+        mb.box_rot(
+            place(Vec3::new(0.88, 0.26, 0.10)),
+            Vec3::new(0.78, 0.09, 0.09),
+            rot,
+            gun,
+        );
+        return place(Vec3::new(1.24, 0.28, 0.08));
+    }
+
+    let crouch = matches!(pose, "kneel" | "cover" | "crew" | "mortar");
+    if crouch {
+        // 蹲/隐蔽/操作姿态：总高约 1.18m
+        mb.box_rot(place(Vec3::new(-0.04, 0.26, 0.0)), Vec3::new(0.38, 0.52, 0.38), rot, uniform);
+        mb.box_rot(place(Vec3::new(0.02, 0.72, 0.0)), Vec3::new(0.34, 0.48, 0.44), rot, vest);
+        mb.box_rot(place(Vec3::new(0.06, 1.07, 0.0)), Vec3::new(0.24, 0.24, 0.25), rot, helmet);
+        if is_heavy {
+            mb.box_rot(place(Vec3::new(0.20, 0.96, 0.18)), Vec3::new(1.05, 0.14, 0.14), rot, tube);
+            place(Vec3::new(0.78, 0.96, 0.18))
+        } else if weapon != "controls" && weapon != "case" {
+            let len = if is_long { 0.86 } else { 0.64 };
+            mb.box_rot(place(Vec3::new(0.34, 0.80, 0.12)), Vec3::new(len, 0.09, 0.08), rot, gun);
+            place(Vec3::new(0.34 + len * 0.5, 0.80, 0.12))
+        } else {
+            place(Vec3::new(0.42, 0.78, 0.0))
+        }
+    } else {
+        // 站姿 / 瞄准 / 行进：总高约 1.72m
+        let step = match pose {
+            "step_l" => 0.08,
+            "step_r" => -0.08,
+            _ => 0.0,
+        };
+        mb.box_rot(place(Vec3::new(step, 0.40, 0.0)), Vec3::new(0.28, 0.80, 0.36), rot, uniform);
+        mb.box_rot(place(Vec3::new(0.0, 1.08, 0.0)), Vec3::new(0.30, 0.60, 0.44), rot, vest);
+        mb.box_rot(place(Vec3::new(0.02, 1.54, 0.0)), Vec3::new(0.25, 0.26, 0.25), rot, helmet);
+        if is_heavy {
+            mb.box_rot(place(Vec3::new(0.18, 1.38, 0.19)), Vec3::new(1.08, 0.14, 0.14), rot, tube);
+            place(Vec3::new(0.78, 1.38, 0.19))
+        } else if weapon != "controls" && weapon != "case" {
+            let len = if is_long { 0.88 } else { 0.66 };
+            mb.box_rot(place(Vec3::new(0.36, 1.18, 0.12)), Vec3::new(len, 0.09, 0.08), rot, gun);
+            place(Vec3::new(0.36 + len * 0.5, 1.18, 0.12))
+        } else {
+            place(Vec3::new(0.45, 1.16, 0.0))
+        }
+    }
+}
+
 impl InfantryState {
     fn stepping(self) -> bool {
         matches!(self.motion, Motion::StepLeft | Motion::StepRight)
@@ -319,7 +403,11 @@ impl InfantryState {
             Motion::Aim if rest == "ready" && matches!(weapon, "rifle" | "mg" | "under") => "aim",
             _ => rest,
         };
-        figures.append(mb, faction, self.coarse, pose, weapon, base, yaw)
+        if self.far {
+            push_far_soldier(mb, faction, pose, weapon, base, yaw)
+        } else {
+            figures.append(mb, faction, self.coarse, pose, weapon, base, yaw)
+        }
     }
 }
 
@@ -364,7 +452,11 @@ fn station(
                     std::f32::consts::FRAC_PI_2,
                 ),
             };
-            figures.append(mb, faction, state.coarse, pose, "controls", position, yaw);
+            if state.far {
+                push_far_soldier(mb, faction, pose, "controls", position, yaw);
+            } else {
+                figures.append(mb, faction, state.coarse, pose, "controls", position, yaw);
+            }
             let front = match weapon {
                 Station::MachineGun => offset(origin, 1.42, 0.72, 0.),
                 Station::Grenade => offset(origin, 1.12, 0.75, 0.),
@@ -512,15 +604,26 @@ pub(super) fn build_infantry_body(
             {
                 let base = offset(origin, x, 0., z);
                 if i == 0 && !state.stepping() && state.motion != Motion::Cover {
-                    figures.append(
-                        mb,
-                        faction,
-                        state.coarse,
-                        "mortar",
-                        "controls",
-                        base,
-                        std::f32::consts::FRAC_PI_2,
-                    );
+                    if state.far {
+                        push_far_soldier(
+                            mb,
+                            faction,
+                            "mortar",
+                            "controls",
+                            base,
+                            std::f32::consts::FRAC_PI_2,
+                        );
+                    } else {
+                        figures.append(
+                            mb,
+                            faction,
+                            state.coarse,
+                            "mortar",
+                            "controls",
+                            base,
+                            std::f32::consts::FRAC_PI_2,
+                        );
+                    }
                 } else {
                     let prop = match i {
                         0 if state.stepping() => "packed_mortar",
@@ -608,6 +711,7 @@ mod tests {
                                 motion,
                                 mode,
                                 coarse,
+                                far: false,
                             },
                             "",
                             &mut mesh,
@@ -668,5 +772,49 @@ mod tests {
             &mut mortar,
         );
         assert!(!mortar.is_empty());
+    }
+
+    #[test]
+    fn far_infantry_lod_reduces_triangles_dramatically() {
+        let mut coarse = MeshBuilder::new();
+        build_infantry_body(
+            super::super::figures::test_library(),
+            "InfantrySquad",
+            ModelFaction::Us,
+            3,
+            false,
+            InfantryState {
+                motion: Motion::Ready,
+                mode: WeaponMode::Primary,
+                coarse: true,
+                far: false,
+            },
+            "",
+            &mut coarse,
+        );
+        let mut far = MeshBuilder::new();
+        let muzzle = build_infantry_body(
+            super::super::figures::test_library(),
+            "InfantrySquad",
+            ModelFaction::Us,
+            3,
+            false,
+            InfantryState {
+                motion: Motion::Aim,
+                mode: WeaponMode::Primary,
+                coarse: true,
+                far: true,
+            },
+            "",
+            &mut far,
+        );
+        assert!(muzzle.is_some_and(|p| p.is_finite() && p.y > 0.0));
+        let coarse_tris = coarse.build().indices().unwrap().len() / 3;
+        let far_tris = far.build().indices().unwrap().len() / 3;
+        assert!(far_tris > 0 && far_tris < 1000, "far_tris={far_tris}");
+        assert!(
+            coarse_tris > far_tris * 20,
+            "expected >20x reduction: coarse={coarse_tris}, far={far_tris}"
+        );
     }
 }

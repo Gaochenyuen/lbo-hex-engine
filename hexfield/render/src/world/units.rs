@@ -9,6 +9,7 @@ use super::terrain::{tile_center_y, TerrainCache};
 use super::WorldRoot;
 use crate::config::{EngineConfig, ModelDetail};
 use crate::hexmap;
+use crate::material::NightLitMaterial;
 use crate::registry::{InfantryState, ModelCache, ModelRegistry, Motion, RotorAxis, WeaponMode};
 use crate::view::{Hex, MapView, UnitView};
 use crate::ViewFrame;
@@ -23,11 +24,20 @@ const NEAR_LOD_EXIT: f32 = 138.0;
 /// 在常规战术距（80~110m）仅占十余像素，拉近到 65m 内再切精细雕塑可省 4× 几何开销。
 const INFANTRY_NEAR_LOD_ENTER: f32 = 65.0;
 const INFANTRY_NEAR_LOD_EXIT: f32 = 80.0;
+/// 远距步兵（>= 135m，单兵不足 ~14×5 像素）切换为超轻量风格化士兵（~48 面/人），
+/// 相对 2,403 面/人的 `lod_` 雕塑再降 ~50× 三角形，彻底消除大地图远景步兵几何过载。
+const INFANTRY_FAR_LOD_ENTER: f32 = 135.0;
+const INFANTRY_FAR_LOD_EXIT: f32 = 112.0;
 
 #[inline]
-fn lod_is_near(foot: bool, was_near: bool, distance: f32) -> bool {
+fn lod_is_near(foot: bool, was_near: bool, distance: f32, thermal_scale: f32) -> bool {
+    let scale = if foot {
+        thermal_scale.clamp(0.55, 1.0)
+    } else {
+        1.0
+    };
     let (enter, exit) = if foot {
-        (INFANTRY_NEAR_LOD_ENTER, INFANTRY_NEAR_LOD_EXIT)
+        (INFANTRY_NEAR_LOD_ENTER * scale, INFANTRY_NEAR_LOD_EXIT * scale)
     } else {
         (NEAR_LOD_ENTER, NEAR_LOD_EXIT)
     };
@@ -35,6 +45,56 @@ fn lod_is_near(foot: bool, was_near: bool, distance: f32) -> bool {
         distance < exit
     } else {
         distance < enter
+    }
+}
+
+#[inline]
+fn lod_infantry_far(was_far: bool, distance: f32, thermal_scale: f32) -> bool {
+    let scale = thermal_scale.clamp(0.55, 1.0);
+    let enter = INFANTRY_FAR_LOD_ENTER * scale;
+    let exit = INFANTRY_FAR_LOD_EXIT * scale;
+    if was_far {
+        distance >= exit
+    } else {
+        distance >= enter
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UnitMat<'a> {
+    Std(&'a Handle<StandardMaterial>),
+    NightFast(&'a Handle<NightLitMaterial>),
+}
+
+#[inline]
+fn select_unit_mat<'a>(
+    assets: &'a WorldAssets,
+    detail: ModelDetail,
+    night: bool,
+    shadows: bool,
+) -> UnitMat<'a> {
+    if night && !shadows {
+        UnitMat::NightFast(assets.unit_night_fast_for(detail))
+    } else {
+        UnitMat::Std(assets.unit_material_for(detail, night))
+    }
+}
+
+#[inline]
+fn apply_unit_mat(commands: &mut Commands, entity: Entity, mat: UnitMat<'_>) {
+    match mat {
+        UnitMat::Std(h) => {
+            commands
+                .entity(entity)
+                .remove::<MeshMaterial3d<NightLitMaterial>>()
+                .insert(MeshMaterial3d(h.clone()));
+        }
+        UnitMat::NightFast(h) => {
+            commands
+                .entity(entity)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(h.clone()));
+        }
     }
 }
 
@@ -81,6 +141,8 @@ pub struct UnitVisual {
     pub squad_weapon: String,
     /// 模型模板版本号（预制模板加载/释放时重建）。
     pub template_version: u64,
+    /// 当前是否绑定轻量黑夜材质（`night && !shadows`）。
+    pub night_fast: bool,
 }
 
 /// 炮塔枢轴标记：子实体局部原点 = 座圈中心。
@@ -114,8 +176,11 @@ pub struct UnitSyncState {
     revision: u64,
     scene_revision: u64,
     detail: Option<ModelDetail>,
+    shadows: bool,
+    night: bool,
     template_version: u64,
     last_lod_cam: Option<Vec3>,
+    last_lod_scale: f32,
     had_foot_pose_anim: bool,
     initialized: bool,
 }
@@ -133,6 +198,7 @@ pub fn sync_units(
     registry: Res<ModelRegistry>,
     mut model_cache: ResMut<ModelCache>,
     camera: Query<&GlobalTransform, With<crate::camera::MainCamera>>,
+    thermal: Option<Res<crate::app::ThermalGovernor>>,
     mut visuals: Query<(Entity, &mut UnitVisual, &mut Transform, Option<&MoveAnim>)>,
     mut state: Local<UnitSyncState>,
 ) {
@@ -145,6 +211,7 @@ pub fn sync_units(
     };
     let view = &frame.view;
     let camera_pos = camera.single().ok().map(|t| t.translation());
+    let thermal_scale = thermal.map(|t| t.lod_scale).unwrap_or(1.0);
     let detail = cfg.model_detail;
     let template_version = model_cache.templates_version();
     let use_cache = terrain_cache.scene_revision == view.scene_revision && terrain_cache.cols > 0;
@@ -153,6 +220,8 @@ pub fn sync_units(
         && state.revision == view.revision
         && state.scene_revision == view.scene_revision
         && state.detail == Some(detail)
+        && state.shadows == cfg.shadows
+        && state.night == view.map.night
         && state.template_version == template_version
         && !state.had_foot_pose_anim
         && (view.units.is_empty() && view.air_units.is_empty() || !visuals.is_empty());
@@ -163,13 +232,13 @@ pub fn sync_units(
             .iter()
             .any(|(_, v, _, anim)| v.foot && (anim.is_some() || v.fire_pose_remaining > 0.0));
         if !any_foot_anim {
-            // 非优化档不切换距离 LOD，静态帧直接返回（零开销）。
-            let lod_active = detail.is_optimized() && crate::config::far_lod_enabled();
+            // 高模档不切换距离 LOD，静态帧直接返回（零开销）；优化/低模档支持步兵远距 LOD。
+            let lod_active = detail != ModelDetail::High && crate::config::far_lod_enabled();
             if !lod_active {
                 return;
             }
-            // 优化档仅当相机移动超过 2 米时做一次轻量级 LOD 距离检查（无需重建 HashMap / HashSet）；
-            // 区分「已缓存模板切换」（低开销，每帧最多 8 个）与「未缓存步兵现拼构建」（每帧最多 1 个），
+            // 优化/低模档仅当相机移动超过 2 米或温控 LOD 缩放变化时做一次轻量级距离检查；
+            // 区分「已缓存模板/远距程序化切换」（极低开销，每帧最多 8 个）与「未缓存高模现拼」（每帧最多 1 个），
             // 避免快速拉近镜头时在同一帧内构建多个 12 人步兵高模造成 >16.67ms 卡顿尖峰。
             const MAX_CACHED_LOD_SWAPS: usize = 8;
             const MAX_UNCACHED_LOD_BUILDS: usize = 1;
@@ -178,35 +247,47 @@ pub fn sync_units(
                 (None, None) => false,
                 _ => true,
             };
-            if !cam_moved {
+            let scale_changed = (thermal_scale - state.last_lod_scale).abs() > 0.03;
+            if !cam_moved && !scale_changed {
                 return;
             }
-            let material = assets.unit_material_for(detail, view.map.night);
+            let material = select_unit_mat(&assets, detail, view.map.night, cfg.shadows);
             let mut cached_swaps = 0usize;
             let mut uncached_builds = 0usize;
             let mut budget_hit = false;
             for (e, mut vis, tf, _) in &mut visuals {
                 let v = vis.as_ref();
+                if detail == ModelDetail::Low && !v.foot {
+                    continue;
+                }
                 if !model_cache.has_lod(&v.model, v.faction, &registry) {
                     continue;
                 }
                 let distance = camera_pos
                     .map(|c| c.distance(tf.as_ref().translation))
                     .unwrap_or(f32::INFINITY);
-                let near = lod_is_near(v.foot, v.near, distance);
-                if near != v.near {
-                    let is_cached = model_cache.is_lod_cached(
-                        &registry,
-                        &v.model,
-                        v.side,
-                        v.hp,
-                        v.deployed,
-                        v.faction,
-                        detail,
-                        near,
-                        v.infantry,
-                    );
-                    if is_cached {
+                let near = if detail.is_optimized() {
+                    lod_is_near(v.foot, v.near, distance, thermal_scale)
+                } else {
+                    false
+                };
+                let far = v.foot && !near && lod_infantry_far(v.infantry.far, distance, thermal_scale);
+                if near != v.near || far != v.infantry.far {
+                    let mut next_infantry = v.infantry;
+                    next_infantry.far = far;
+                    let is_fast = far
+                        || model_cache.is_lod_cached(
+                            &registry,
+                            &v.model,
+                            v.side,
+                            v.hp,
+                            v.deployed,
+                            v.faction,
+                            detail,
+                            near,
+                            next_infantry,
+                        );
+                    if is_fast {
                         if cached_swaps >= MAX_CACHED_LOD_SWAPS {
                             budget_hit = true;
                             continue;
@@ -224,7 +305,6 @@ pub fn sync_units(
                     let hp = v.hp;
                     let deployed = v.deployed;
                     let faction = v.faction;
-                    let infantry = v.infantry;
                     let squad_weapon = v.squad_weapon.clone();
                     let model = model_cache.get_lod(
                         &registry,
@@ -235,17 +315,17 @@ pub fn sync_units(
                         faction,
                         detail,
                         near,
-                        infantry,
+                        next_infantry,
                         &squad_weapon,
                         &mut meshes,
                     );
                     commands.entity(e).despawn_related::<Children>();
-                    commands
-                        .entity(e)
-                        .insert((Mesh3d(model.body.clone()), MeshMaterial3d(material.clone())));
+                    commands.entity(e).insert(Mesh3d(model.body.clone()));
+                    apply_unit_mat(&mut commands, e, material);
                     let turret = spawn_model_children(&mut commands, e, &model, &assets, material);
                     let vm = vis.as_mut();
                     vm.near = near;
+                    vm.infantry = next_infantry;
                     vm.foot = model.foot;
                     vm.height = model.height;
                     vm.turret = turret;
@@ -253,6 +333,7 @@ pub fn sync_units(
             }
             if !budget_hit {
                 state.last_lod_cam = camera_pos;
+                state.last_lod_scale = thermal_scale;
             }
             return;
         }
@@ -285,6 +366,7 @@ pub fn sync_units(
             &view.map,
             use_cache.then_some(&*terrain_cache),
             camera_pos,
+            thermal_scale,
             u,
             air,
         );
@@ -300,8 +382,11 @@ pub fn sync_units(
     state.revision = view.revision;
     state.scene_revision = view.scene_revision;
     state.detail = Some(detail);
+    state.shadows = cfg.shadows;
+    state.night = view.map.night;
     state.template_version = template_version;
     state.last_lod_cam = camera_pos;
+    state.last_lod_scale = thermal_scale;
     state.had_foot_pose_anim = visuals
         .iter()
         .any(|(_, v, _, anim)| v.foot && (anim.is_some() || v.fire_pose_remaining > 0.0));
@@ -314,19 +399,19 @@ fn spawn_model_children(
     parent: Entity,
     model: &crate::registry::UnitModel,
     assets: &WorldAssets,
-    material: &Handle<StandardMaterial>,
+    material: UnitMat<'_>,
 ) -> Option<Entity> {
     let mut turret_entity = None;
     if let Some(turret) = &model.turret {
         let e = commands
             .spawn((
                 Mesh3d(turret.clone()),
-                MeshMaterial3d(material.clone()),
                 Transform::from_translation(model.turret_pivot),
                 TurretPivot,
                 ChildOf(parent),
             ))
             .id();
+        apply_unit_mat(commands, e, material);
         turret_entity = Some(e);
     }
     for rotor in &model.rotors {
@@ -338,7 +423,6 @@ fn spawn_model_children(
         let e = commands
             .spawn((
                 Mesh3d(rotor.blades.clone()),
-                MeshMaterial3d(material.clone()),
                 Transform::from_translation(rotor.offset)
                     .with_rotation(base * Quat::from_rotation_y(rotor.phase)),
                 Rotor {
@@ -349,6 +433,7 @@ fn spawn_model_children(
                 ChildOf(parent),
             ))
             .id();
+        apply_unit_mat(commands, e, material);
         if let Some(disc) = &rotor.disc {
             commands.spawn((
                 Mesh3d(disc.clone()),
@@ -376,6 +461,7 @@ fn update_or_spawn(
     map: &MapView,
     terrain_cache: Option<&TerrainCache>,
     camera_pos: Option<Vec3>,
+    thermal_scale: f32,
     u: &UnitView,
     air: bool,
 ) {
@@ -385,6 +471,7 @@ fn update_or_spawn(
     let resting = if u.foot {
         InfantryState {
             coarse: false,
+            far: false,
             mode: WeaponMode::selected(u.missile_mode, u.aa_mode),
             motion: if u.suppressed {
                 Motion::Cover
@@ -410,8 +497,10 @@ fn update_or_spawn(
     let has_lod = detail.is_optimized()
         && crate::config::far_lod_enabled()
         && cache.has_lod(&u.model, faction, registry);
-    // 白天保持 unlit（原版/低模双面、优化档背面剔除）；黑夜切换为冷月光 PBR 材质。
-    let material = assets.unit_material_for(detail, map.night);
+    // 白天保持 unlit（原版/低模双面、优化档背面剔除）；
+    // 黑夜无阴影时使用超轻量 `NightLitMaterial` 替代通用 PBR，有阴影时保留 PBR。
+    let night_fast = map.night && !cfg.shadows;
+    let material = select_unit_mat(assets, detail, map.night, cfg.shadows);
     let template_version = cache.templates_version();
     if let Some(e) = existing.get(&key).copied() {
         if let Ok((_, mut vis, mut tf, anim)) = visuals.get_mut(e) {
@@ -419,12 +508,17 @@ fn update_or_spawn(
             let model_vis_changed = v.model_visible != show_model;
             // 带回差的距离 LOD：拉近到 ENTER 以内切近景，拉远到 EXIT 以外切远景。
             let near = if has_lod {
-                lod_is_near(u.foot, v.near, distance)
+                lod_is_near(u.foot, v.near, distance, thermal_scale)
             } else {
-                true
+                detail != ModelDetail::Low
             };
+            let foot_far_allowed =
+                u.foot && detail != ModelDetail::High && crate::config::far_lod_enabled();
             let mut infantry = resting;
             if u.foot {
+                infantry.far = foot_far_allowed
+                    && !near
+                    && lod_infantry_far(v.infantry.far, distance, thermal_scale);
                 if let Some(movement) = anim {
                     infantry.motion = if (movement.t * 7.) as u32 % 2 == 0 {
                         Motion::StepLeft
@@ -444,7 +538,8 @@ fn update_or_spawn(
                 || v.detail != detail
                 || v.near != near
                 || v.squad_weapon != u.squad_weapon
-                || v.template_version != template_version;
+                || v.template_version != template_version
+                || v.night_fast != night_fast;
             let old_logical = v.logical;
             let max_hp = u.max_hp.max(1);
             let meta_changed = model_vis_changed
@@ -496,9 +591,8 @@ fn update_or_spawn(
                     meshes,
                 );
                 commands.entity(e).despawn_related::<Children>();
-                commands
-                    .entity(e)
-                    .insert((Mesh3d(model.body.clone()), MeshMaterial3d(material.clone())));
+                commands.entity(e).insert(Mesh3d(model.body.clone()));
+                apply_unit_mat(commands, e, material);
                 if detail.is_optimized() && model.foot {
                     commands.entity(e).insert(bevy::pbr::NotShadowCaster);
                 } else {
@@ -515,6 +609,7 @@ fn update_or_spawn(
                 vm.height = model.height;
                 vm.turret = turret;
                 vm.template_version = template_version;
+                vm.night_fast = night_fast;
             }
             if anim.is_none() {
                 if old_logical != logical_pos {
@@ -536,7 +631,15 @@ fn update_or_spawn(
         }
         existing.remove(&key);
     }
-    let near = !has_lod || lod_is_near(u.foot, false, distance);
+    let near = if has_lod {
+        lod_is_near(u.foot, false, distance, thermal_scale)
+    } else {
+        detail != ModelDetail::Low
+    };
+    let mut initial_infantry = resting;
+    if u.foot && detail != ModelDetail::High && crate::config::far_lod_enabled() && !near {
+        initial_infantry.far = lod_infantry_far(false, distance, thermal_scale);
+    }
     let model = cache.get_lod(
         registry,
         &u.model,
@@ -546,7 +649,7 @@ fn update_or_spawn(
         faction,
         detail,
         near,
-        resting,
+        initial_infantry,
         &u.squad_weapon,
         meshes,
     );
@@ -555,7 +658,6 @@ fn update_or_spawn(
     let e = commands
         .spawn((
             Mesh3d(model.body.clone()),
-            MeshMaterial3d(material.clone()),
             Transform::from_translation(pos)
                 .with_rotation(Quat::from_rotation_y(-heading))
                 .with_scale(Vec3::splat(0.01)),
@@ -567,6 +669,7 @@ fn update_or_spawn(
             ChildOf(root),
         ))
         .id();
+    apply_unit_mat(commands, e, material);
     // 优化档下徒步步兵不参与 4 级阴影贴图光栅化（地表为 unlit 烘焙光照，1.7m 士兵几乎无可见阴影但面数极高）。
     if detail.is_optimized() && model.foot {
         commands.entity(e).insert(bevy::pbr::NotShadowCaster);
@@ -587,7 +690,7 @@ fn update_or_spawn(
         hp: u.hp,
         max_hp: u.max_hp.max(1),
         deployed: u.deployed,
-        infantry: resting,
+        infantry: initial_infantry,
         fire_pose_remaining: 0.,
         fire_mode: resting.mode,
         faction,
@@ -602,6 +705,7 @@ fn update_or_spawn(
         rooftop: u.rooftop,
         squad_weapon: u.squad_weapon.clone(),
         template_version,
+        night_fast,
     });
     existing.insert(key, e);
 }

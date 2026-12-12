@@ -784,12 +784,14 @@ pub fn build_road_mesh(map: &MapView) -> Mesh {
 }
 
 /// 分块生成地形/网格/水面/道路/桥梁/建筑/装饰物/据点，并返回预计算的 [`TerrainCache`]。
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_terrain(
     commands: &mut Commands,
     parent: Entity,
     scene_revision: u64,
     map: &MapView,
     keypoints: &[KeypointView],
+    shadows: bool,
     assets: &WorldAssets,
     meshes: &mut Assets<Mesh>,
 ) -> TerrainCache {
@@ -949,6 +951,7 @@ pub fn spawn_terrain(
                 }
             }
 
+            let use_fast_night = night && !shadows;
             let terrain_mat = if night {
                 &assets.terrain_material_night
             } else {
@@ -960,24 +963,50 @@ pub fn spawn_terrain(
                 &assets.grid_material
             };
             if !opaque_mb.is_empty() {
+                if use_fast_night {
+                    // 黑夜无阴影地表/林木无视角相关高光：直接将月光+轮廓补光+天光烘焙进顶点色，
+                    // 复用与白天相同的超轻 unlit 渲染管线，视觉逐项等价且省去全屏逐片元光照开销。
+                    opaque_mb.bake_night_moonlight(
+                        Color::srgb(0.84, 0.90, 0.98),
+                        [0.008, 0.014, 0.025],
+                    );
+                }
+                let mesh_handle = meshes.add(opaque_mb.build_render_only());
+                let mat = if use_fast_night {
+                    &assets.terrain_material
+                } else {
+                    terrain_mat
+                };
                 commands.spawn((
                     Name::new(format!("terrain-opaque-{cx}-{cy}")),
-                    Mesh3d(meshes.add(opaque_mb.build_render_only())),
-                    MeshMaterial3d(terrain_mat.clone()),
+                    Mesh3d(mesh_handle),
+                    MeshMaterial3d(mat.clone()),
                     Transform::default(),
                     bevy::pbr::NotShadowCaster,
                     ChildOf(parent),
                 ));
             }
             if night && !water_mb.is_empty() {
-                commands.spawn((
-                    Name::new(format!("terrain-water-{cx}-{cy}")),
-                    Mesh3d(meshes.add(water_mb.build_render_only())),
-                    MeshMaterial3d(assets.water_material_night.clone()),
-                    Transform::default(),
-                    bevy::pbr::NotShadowCaster,
-                    ChildOf(parent),
-                ));
+                let mesh_handle = meshes.add(water_mb.build_render_only());
+                if use_fast_night {
+                    commands.spawn((
+                        Name::new(format!("terrain-water-{cx}-{cy}")),
+                        Mesh3d(mesh_handle),
+                        MeshMaterial3d(assets.water_night_fast.clone()),
+                        Transform::default(),
+                        bevy::pbr::NotShadowCaster,
+                        ChildOf(parent),
+                    ));
+                } else {
+                    commands.spawn((
+                        Name::new(format!("terrain-water-{cx}-{cy}")),
+                        Mesh3d(mesh_handle),
+                        MeshMaterial3d(assets.water_material_night.clone()),
+                        Transform::default(),
+                        bevy::pbr::NotShadowCaster,
+                        ChildOf(parent),
+                    ));
+                }
             }
             if !grid_mb.is_empty() {
                 commands.spawn((
@@ -1051,7 +1080,7 @@ pub fn spawn_terrain(
     }
 
     // 4. 建筑（单纹理数组材质 + 索引化按区块合并，每区块 1 次绘制调用）
-    super::buildings::spawn(commands, parent, map, &cache, assets, meshes);
+    super::buildings::spawn(commands, parent, map, &cache, shadows, assets, meshes);
 
     // 6. 关键据点 / 大本营：旗帜 + 阵营色地面标记。
     for kp in keypoints {

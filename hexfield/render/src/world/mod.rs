@@ -169,6 +169,8 @@ fn ensure_world(
     mut queue: ResMut<fx::VisualQueue>,
     roots: Query<Entity, With<WorldRoot>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     assets: Option<Res<WorldAssets>>,
     mut terrain_cache: ResMut<terrain::TerrainCache>,
     mut camera_rig: ResMut<CameraRig>,
@@ -310,6 +312,13 @@ fn ensure_world(
         &view.map,
         &view.keypoints,
         cfg.shadows,
+        match std::env::var("HEXFIELD_MAP_DETAIL").as_deref() {
+            Ok("high") => false,
+            Ok("optimized") => true,
+            _ => cfg.model_detail != crate::config::ModelDetail::High,
+        },
+        &mut images,
+        &mut materials,
         &assets,
         &mut meshes,
     );

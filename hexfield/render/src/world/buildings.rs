@@ -1,18 +1,14 @@
-//! 连片建筑共用平面屋顶纹理，只为露在外面的边生成墙面。
+//! 建筑按地块生成独立体量与院落，墙面和屋顶共用一个纹理数组。
 //!
 //! 建筑外观键为字符串（MapView.building_types），纹理绑定来自
 //! assets/style.json；未标注的格默认 "residential"。
 //! 运行时所有建筑纹理合入单张 `Texture2dArray` 扩展材质，同一空间区块内
 //! 全部建筑（含所有类型/墙面/屋顶变体）合并为 1 个索引化网格、1 次绘制调用。
 use super::terrain::{TerrainCache, ELEV_STEP, H_BUILDING, MAP_CHUNK};
-use crate::hexmap::{self, HEX_RADIUS};
+use crate::hexmap;
 use crate::material::{
     repeating_texture_array, BuildingArrayExt, BuildingArrayMaterial, LayeredSurface,
 };
-#[cfg(test)]
-use super::terrain::{build_corner_heights, corner_key};
-#[cfg(test)]
-use crate::material::Surface;
 use crate::view::{Hex, MapView, ELEV_MAX, ELEV_MIN};
 use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
@@ -197,94 +193,44 @@ pub fn pick_roof_cached(
     None
 }
 
-/// 从候选格中取出一片六邻接、同类型的区域。剩余格可继续用于枚举其他建筑。
-fn take_building_region(
-    remaining: &mut std::collections::BTreeSet<Hex>,
-    types: &BTreeMap<Hex, String>,
-    start: Hex,
-) -> Vec<Hex> {
-    if !remaining.remove(&start) {
-        return Vec::new();
-    }
-    let kind = types.get(&start).map(String::as_str).unwrap_or(DEFAULT_KIND);
-    let mut cells = vec![start];
-    let mut i = 0;
-    while i < cells.len() {
-        for neighbor in cells[i].neighbors() {
-            if remaining.contains(&neighbor) {
-                let nkind = types
-                    .get(&neighbor)
-                    .map(String::as_str)
-                    .unwrap_or(DEFAULT_KIND);
-                if nkind == kind {
-                    remaining.remove(&neighbor);
-                    cells.push(neighbor);
-                }
-            }
-        }
-        i += 1;
-    }
-    cells
+/// The four corners remain within the hex; the same dimensions determine
+/// coping, facade and ambient occlusion. Reserve the roof centre for units.
+pub(super) fn footprint(h: Hex) -> Vec2 {
+    let j = super::terrain::hash2(h.q + 7, h.r + 9);
+    Vec2::new(3.52 + 0.72 * j, 2.52 + 0.68 * (1. - j))
 }
 
-#[cfg(test)]
-type Batch = (i32, i32, String, usize);
-
-#[cfg(test)]
-fn surfaces(map: &MapView) -> BTreeMap<Batch, Surface> {
-    let mut remaining = map.buildings.clone();
-    remaining.retain(|h| hexmap::hex_in_map(*h, map.cols, map.rows));
-    let mut batches: BTreeMap<Batch, Surface> = BTreeMap::new();
-    if remaining.is_empty() {
-        return batches;
+fn block(surface: &mut LayeredSurface, h: Hex, cache: &TerrainCache, layers: [u32; 4]) {
+    let center = hexmap::axial_to_world(h);
+    let size = footprint(h);
+    let k = (super::terrain::hash2(h.q + 103, h.r + 31) * 4.) as usize;
+    let wall = layers[k % 2];
+    let roof = layers[2 + k / 2];
+    let top = cache.roof_y_at(h).unwrap();
+    let base = cache.tile_center_y(h);
+    let floor = cache.corner_y_at(h).into_iter().fold(base, f32::min) - 0.06;
+    let point = |x: f32, z: f32, y: f32| Vec3::new(center.x + x * size.x, y, center.y + z * size.y);
+    let corners = [
+        point(-1., -1., top),
+        point(1., -1., top),
+        point(1., 1., top),
+        point(-1., 1., top),
+    ];
+    let height = (top - floor) / (top - base).max(0.1);
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        surface.wall_quad(
+            [a.with_y(floor), a, b, b.with_y(floor)],
+            [Vec2::Y * height, Vec2::ZERO, Vec2::X, Vec2::new(1., height)],
+            wall,
+        );
     }
-    let ground = build_corner_heights(map);
-    while let Some(&anchor) = remaining.first() {
-        let kind = building_kind(map, anchor);
-        let noise = super::terrain::hash2(anchor.q, anchor.r);
-        let style = (noise * 4.0) as usize;
-        for h in take_building_region(&mut remaining, &map.building_types, anchor) {
-            let (col, row) = hexmap::axial_to_offset(h);
-            let batch = |template| (col / MAP_CHUNK, row / MAP_CHUNK, kind.clone(), template);
-            let center = hexmap::axial_to_world(h);
-            let corners = hexmap::hex_corners(center, HEX_RADIUS);
-            let top = roof_y(map, h);
-            let at = |p: Vec2, y| Vec3::new(p.x, y, p.y);
-            let roof_uv = |p: Vec2| p / Vec2::new(12.0, 6.0);
-            for i in 0..6 {
-                let a = corners[i];
-                let b = corners[(i + 1) % 6];
-                batches.entry(batch(2 + style / 2)).or_default().triangle(
-                    [at(center, top), at(b, top), at(a, top)],
-                    [roof_uv(center), roof_uv(b), roof_uv(a)],
-                );
-                let n = h.neighbors()[5 - i];
-                let (base_a, base_b) = if map.buildings.contains(&n) {
-                    let next = roof_y(map, n);
-                    if next >= top {
-                        continue;
-                    }
-                    (next, next)
-                } else {
-                    (
-                        ground[&corner_key(a)].min(top),
-                        ground[&corner_key(b)].min(top),
-                    )
-                };
-                let wall = batches.entry(batch(style % 2)).or_default();
-                let lo_a = at(a, base_a);
-                let lo_b = at(b, base_b);
-                let hi_a = at(a, top);
-                let hi_b = at(b, top);
-                let height = height(&kind);
-                let uv_a = Vec2::new(0.0, (top - base_a) / height);
-                let uv_b = Vec2::new(1.0, (top - base_b) / height);
-                wall.triangle([lo_a, hi_a, hi_b], [uv_a, Vec2::ZERO, Vec2::X]);
-                wall.triangle([lo_a, hi_b, lo_b], [uv_a, Vec2::X, uv_b]);
-            }
-        }
-    }
-    batches
+    surface.wall_quad(
+        [corners[0], corners[3], corners[2], corners[1]],
+        [Vec2::ZERO, Vec2::Y, Vec2::ONE, Vec2::X],
+        roof,
+    );
 }
 
 /// 按空间区块生成索引化纹理数组建筑网格：每区块仅 1 个实体、1 次绘制调用。
@@ -300,11 +246,7 @@ pub(super) fn spawn(
     if map.buildings.is_empty() {
         return;
     }
-    let mut remaining = map.buildings.clone();
-    remaining.retain(|h| hexmap::hex_in_map(*h, map.cols, map.rows));
-    if remaining.is_empty() {
-        return;
-    }
+
     let default_layers = assets
         .building_layers
         .get(DEFAULT_KIND)
@@ -313,60 +255,20 @@ pub(super) fn spawn(
 
     let mut chunks: HashMap<(i32, i32), LayeredSurface> = HashMap::new();
 
-    while let Some(&anchor) = remaining.first() {
-        let kind = building_kind(map, anchor);
-        let layer_set = assets
+    for &h in &map.buildings {
+        if !cache.contains(h) {
+            continue;
+        }
+        let layers = assets
             .building_layers
-            .get(&kind)
+            .get(building_kind_str(map, h))
             .copied()
             .unwrap_or(default_layers);
-        let wall_h = height(&kind);
-        // 以区域的固定锚点选模板，重绘和读档后保持一致。
-        let noise = super::terrain::hash2(anchor.q, anchor.r);
-        let style = (noise * 4.0) as usize;
-        let wall_layer = layer_set[style % 2];
-        let roof_layer = layer_set[2 + style / 2];
-
-        for h in take_building_region(&mut remaining, &map.building_types, anchor) {
-            let (col, row) = hexmap::axial_to_offset(h);
-            let chunk_key = (col / MAP_CHUNK, row / MAP_CHUNK);
-            let surface = chunks.entry(chunk_key).or_default();
-
-            let center = hexmap::axial_to_world(h);
-            let corners = hexmap::hex_corners(center, HEX_RADIUS);
-            let top = cache.roof_y_at(h).unwrap_or_else(|| roof_y(map, h));
-            let corner_ys = cache.corner_y_at(h);
-
-            // 屋顶：6 顶点 4 三角形（相比 18 顶点 6 三角形减少 67% 顶点、33% 面数）。
-            surface.hex_roof(corners, top, roof_layer);
-
-            let neighbors = h.neighbors();
-            for i in 0..6 {
-                let j = (i + 1) % 6;
-                let a = corners[i];
-                let b = corners[j];
-                let n = neighbors[5 - i];
-                let (base_a, base_b) = if let Some(next) = cache.roof_y_at(n) {
-                    if next >= top {
-                        continue;
-                    }
-                    (next, next)
-                } else {
-                    (corner_ys[i].min(top), corner_ys[j].min(top))
-                };
-                let lo_a = Vec3::new(a.x, base_a, a.y);
-                let lo_b = Vec3::new(b.x, base_b, b.y);
-                let hi_a = Vec3::new(a.x, top, a.y);
-                let hi_b = Vec3::new(b.x, top, b.y);
-                let uv_a = Vec2::new(0.0, (top - base_a) / wall_h);
-                let uv_b = Vec2::new(1.0, (top - base_b) / wall_h);
-                surface.wall_quad(
-                    [lo_a, hi_a, hi_b, lo_b],
-                    [uv_a, Vec2::ZERO, Vec2::X, uv_b],
-                    wall_layer,
-                );
-            }
-        }
+        let (col, row) = hexmap::axial_to_offset(h);
+        let surface = chunks
+            .entry((col / MAP_CHUNK, row / MAP_CHUNK))
+            .or_default();
+        block(surface, h, cache, layers);
     }
 
     let material = match (map.night, shadows) {
@@ -398,34 +300,31 @@ mod tests {
     }
 
     #[test]
-    fn connected_roofs_share_uvs_and_only_exposed_walls_are_drawn() {
-        let mut map = MapView { cols: 18, rows: 10, ..default() };
-        // 跨网格批次的两格建筑，公共边上应没有墙。
-        add_building(&mut map, 7, 2);
-        add_building(&mut map, 8, 2);
-        let mesh = surfaces(&map);
-        let triangles = |mesh: &BTreeMap<Batch, Surface>, roof: bool| {
-            mesh.iter()
-                .filter(|((_, _, _, v), _)| (*v >= 2) == roof)
-                .map(|(_, s)| s.positions.len() / 3)
-                .sum::<usize>()
+    fn lots_fit_hex_and_keep_roof_plane() {
+        let mut map = MapView {
+            cols: 18,
+            rows: 10,
+            ..default()
         };
-        assert_eq!(triangles(&mesh, false), 10 * 2);
-        assert_eq!(triangles(&mesh, true), 2 * 6);
-        for ((_, _, _, v), surface) in &mesh {
-            if *v >= 2 {
-                for ((p, n), uv) in surface
-                    .positions
-                    .iter()
-                    .zip(&surface.normals)
-                    .zip(&surface.uvs)
-                {
-                    assert!(n.y > 0.99);
-                    assert_eq!(*uv, Vec2::new(p.x / 12.0, p.z / 6.0));
-                }
-            }
+        for c in 0..18 {
+            add_building(&mut map, c, 2);
         }
         map.elevations.insert(hexmap::offset_to_axial(8, 2), 1);
-        assert_eq!(triangles(&surfaces(&map), false), 11 * 2);
+        let cache = TerrainCache::build(1, &map);
+        for &h in &map.buildings {
+            let mut surface = LayeredSurface::default();
+            block(&mut surface, h, &cache, [0, 1, 2, 3]);
+            let mesh = surface.build_render_only();
+            let positions = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            assert_eq!(positions.len(), 20);
+            for &[x, y, z] in &positions[16..] {
+                assert_eq!(hexmap::world_to_axial(x, z), h);
+                assert_eq!(y, roof_y(&map, h));
+            }
+        }
     }
 }

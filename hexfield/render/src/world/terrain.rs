@@ -5,6 +5,9 @@
 //! 外圈用斜边落到共享棱高；岩石在自身格内隆起，水域下沉。相邻格共用同一
 //! 组棱高，所以斜边严丝合缝，不会出现竖直断崖或裂缝。
 
+mod atlas;
+mod scenery;
+
 use super::assets::WorldAssets;
 use super::mesh_kit::MeshBuilder;
 use crate::hexmap::{self, HEX_RADIUS};
@@ -173,6 +176,8 @@ impl TerrainCache {
                 water_y[i] = H_WATER + elev;
                 let e_base = if custom[i].is_some() {
                     base
+                } else if f & FLAG_WATER != 0 {
+                    H_WATER
                 } else if (f & FLAG_OBSTACLE) != 0 {
                     base.min(H_SLOPE_CAP)
                 } else {
@@ -271,7 +276,11 @@ impl TerrainCache {
     pub fn roof_y_at(&self, h: Hex) -> Option<f32> {
         let i = self.index(h)?;
         let y = self.roof_y[i];
-        if y.is_nan() { None } else { Some(y) }
+        if y.is_nan() {
+            None
+        } else {
+            Some(y)
+        }
     }
 
     #[inline]
@@ -283,22 +292,27 @@ impl TerrainCache {
 
     #[inline]
     pub fn is_water(&self, h: Hex) -> bool {
-        self.index(h).is_some_and(|i| (self.flags[i] & FLAG_WATER) != 0)
+        self.index(h)
+            .is_some_and(|i| (self.flags[i] & FLAG_WATER) != 0)
     }
 
     #[inline]
     pub fn is_building(&self, h: Hex) -> bool {
-        self.index(h).is_some_and(|i| (self.flags[i] & FLAG_BUILDING) != 0)
+        self.index(h)
+            .is_some_and(|i| (self.flags[i] & FLAG_BUILDING) != 0)
     }
 
     #[inline]
     pub fn is_bridge(&self, h: Hex) -> bool {
-        self.index(h).is_some_and(|i| (self.flags[i] & FLAG_BRIDGE) != 0)
+        self.index(h)
+            .is_some_and(|i| (self.flags[i] & FLAG_BRIDGE) != 0)
     }
 
     #[inline]
     pub fn elevation_at(&self, h: Hex) -> i32 {
-        self.index(h).map(|i| self.elevations[i] as i32).unwrap_or(0)
+        self.index(h)
+            .map(|i| self.elevations[i] as i32)
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -436,7 +450,9 @@ pub fn tile_water_y(map: &MapView, h: Hex) -> f32 {
 /// 供共享棱使用的“视觉高度”：岩山先夹到坡顶上限，海拔照样保留。
 fn edge_height(map: &MapView, h: Hex) -> f32 {
     let base = base_height(map, h);
-    let base = if map.obstacles.contains(&h) {
+    let base = if map.water.contains(&h) {
+        H_WATER
+    } else if map.obstacles.contains(&h) {
         base.min(H_SLOPE_CAP)
     } else {
         base
@@ -473,57 +489,6 @@ pub(super) fn build_corner_heights(map: &MapView) -> HashMap<CornerKey, f32> {
     acc.into_iter()
         .map(|(key, (sum, count))| (key, sum / count.max(1) as f32))
         .collect()
-}
-
-/// 自定义地块的地表颜色：与内置地表使用同一海拔/抖动规则。
-#[inline]
-fn custom_tile_color(col: i32, row: i32, custom: CustomTerrain, elev: f32) -> Color {
-    let j = jitter(col, row, 3);
-    let base = Color::srgb_u8(custom.color[0], custom.color[1], custom.color[2]);
-    let s = base.to_srgba();
-    let fac = 1.0 + elev * 0.035;
-    Color::srgb(
-        (s.red * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
-        (s.green * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
-        (s.blue * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
-    )
-}
-
-/// 地形配色（扁平标志版，无 BTreeSet 查找）。
-#[inline]
-fn tile_color_from_flags(
-    c: i32,
-    r: i32,
-    f: u8,
-    elev: f32,
-    palette: &super::buildings::art::TerrainPalette,
-) -> Color {
-    let j = jitter(c, r, 3);
-    let [red, green, blue] = if (f & FLAG_WATER) != 0 {
-        palette.water
-    } else if (f & FLAG_OBSTACLE) != 0 {
-        palette.rock
-    } else if (f & FLAG_FOREST) != 0 {
-        palette.forest
-    } else if (f & FLAG_BUILDING) != 0 {
-        palette.building
-    } else if (f & FLAG_ROAD) != 0 {
-        palette.road
-    } else if j > 0.45 {
-        palette.plain_light
-    } else if j < -0.35 {
-        palette.plain_dry
-    } else {
-        palette.plain
-    };
-    let base = Color::srgb_u8(red, green, blue);
-    let s = base.to_srgba();
-    let fac = 1.0 + elev * 0.035;
-    Color::srgb(
-        (s.red * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
-        (s.green * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
-        (s.blue * fac * (1.0 + j * 0.03)).clamp(0.0, 1.0),
-    )
 }
 
 /// 单个六边形的地表（共享顶点优化版：18 顶点 16 三角形，替代旧版 42 顶点 18 三角形）。
@@ -606,13 +571,8 @@ fn build_terrain_mesh(map: &MapView, palette: &super::buildings::art::TerrainPal
         for col in 0..cache.cols {
             let i = (row as usize) * (cache.cols as usize) + (col as usize);
             let h = hexmap::axial_from_offset(col, row);
-            let base = tile_color_from_flags(
-                col,
-                row,
-                cache.flags[i],
-                cache.elevations[i] as f32,
-                palette,
-            );
+            let [r, g, b] = palette.plain;
+            let base = Color::srgb_u8(r, g, b);
             push_hex_surface_cached(
                 &mut mb,
                 hexmap::axial_to_world(h),
@@ -730,7 +690,10 @@ fn push_hex_grid_edges(mb: &mut MeshBuilder, cache: &TerrainCache, h: Hex, idx: 
 pub fn build_grid_mesh(map: &MapView) -> Mesh {
     let cache = TerrainCache::build(0, map);
     let mut mb = MeshBuilder::new();
-    mb.reserve((cache.cols * cache.rows) as usize * 12, (cache.cols * cache.rows) as usize * 18);
+    mb.reserve(
+        (cache.cols * cache.rows) as usize * 12,
+        (cache.cols * cache.rows) as usize * 18,
+    );
     for row in 0..cache.rows {
         for col in 0..cache.cols {
             let idx = (row as usize) * (cache.cols as usize) + (col as usize);
@@ -792,297 +755,103 @@ pub fn spawn_terrain(
     map: &MapView,
     keypoints: &[KeypointView],
     shadows: bool,
+    compact: bool,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
     assets: &WorldAssets,
     meshes: &mut Assets<Mesh>,
 ) -> TerrainCache {
     let cache = TerrainCache::build_with_defs(scene_revision, map, &assets.terrain_defs);
 
-    // 1. 按 12×12 区块构建地图网格：
-    //    地表 + 水面 + 道路 + 树木/岩石 全部使用相同的无光照不透明背面剔除顶点色材质，
-    //    合并进每个区块的单个 `terrain-opaque-{cx}-{cy}` 网格，把每块绘制调用再压减 3~4 倍！
+    let _span = crate::perf::span("terrain.bake");
+    let mut atlas = atlas::Atlas::bake(&cache, &assets.terrain_palette, compact, map.night);
+    let night = map.night;
+    // Reserve a handle first so all chunks can contribute to the same shadow
+    // field. Upload once, after the final cross-chunk stamp has landed.
+    let texture = images.reserve_handle();
+    let terrain = materials.add(StandardMaterial {
+        base_color_texture: Some(texture.clone()),
+        unlit: true,
+        ..default()
+    });
     let chunks_x = ((cache.cols + MAP_CHUNK - 1) / MAP_CHUNK).max(0);
     let chunks_y = ((cache.rows + MAP_CHUNK - 1) / MAP_CHUNK).max(0);
-    let palette = &assets.terrain_palette;
-    let tree_pine = meshes.get(&assets.tree_pine).cloned();
-    let tree_broad = meshes.get(&assets.tree_broad).cloned();
-    let rock = meshes.get(&assets.rock).cloned();
-    // 与原 water_material (srgb 0.26, 0.55, 0.72) × 烘焙光照顶点色精确等价的线性颜色。
-    let water_lin = Color::srgb(0.26, 0.55, 0.72).to_linear();
-    let water_deep_k = (Color::srgb(0.82, 0.82, 0.82).to_linear().red * 1.144_726_3).min(1.0);
-    let water_col_normal = Color::LinearRgba(water_lin);
-    let water_col_deep = Color::LinearRgba(LinearRgba::rgb(
-        water_lin.red * water_deep_k,
-        water_lin.green * water_deep_k,
-        water_lin.blue * water_deep_k,
-    ));
-
-    let night = map.night;
     for cy in 0..chunks_y {
-        let r0 = cy * MAP_CHUNK;
-        let r1 = (r0 + MAP_CHUNK).min(cache.rows);
         for cx in 0..chunks_x {
-            let c0 = cx * MAP_CHUNK;
-            let c1 = (c0 + MAP_CHUNK).min(cache.cols);
-            let cell_cap = ((c1 - c0) * (r1 - r0)) as usize;
-
-            let mut opaque_mb = MeshBuilder::new();
-            opaque_mb.reserve(cell_cap * 24, cell_cap * 64);
-            let mut water_mb = MeshBuilder::new().without_baked_light();
-            let mut grid_mb = MeshBuilder::new();
-            grid_mb.reserve(cell_cap * 12, cell_cap * 18);
-
-            for row in r0..r1 {
-                for col in c0..c1 {
-                    let i = (row as usize) * (cache.cols as usize) + (col as usize);
-                    let f = cache.flags[i];
-                    let custom = cache.custom[i];
-                    // 自定义地块覆盖内置地块的地表外观；规则语义仍由内容包展开到 flags。
-                    let visual_f = if custom.is_some() { 0 } else { f };
+            let cols = cx * MAP_CHUNK..((cx + 1) * MAP_CHUNK).min(cache.cols);
+            let rows = cy * MAP_CHUNK..((cy + 1) * MAP_CHUNK).min(cache.rows);
+            let mut mb = MeshBuilder::new();
+            mb.set_bake_light(!night);
+            mb.reserve(cols.len() * rows.len() * 24, cols.len() * rows.len() * 64);
+            for row in rows.clone() {
+                for col in cols.clone() {
+                    let i = (row * cache.cols + col) as usize;
                     let h = hexmap::axial_from_offset(col, row);
                     let center = hexmap::axial_to_world(h);
-                    let elev = cache.elevations[i] as f32;
-                    let base = if let Some(c) = custom {
-                        custom_tile_color(col, row, c, elev)
+                    let y = if cache.is_water(h) && cache.custom[i].is_none() {
+                        cache.water_y[i]
                     } else {
-                        tile_color_from_flags(col, row, f, elev, palette)
+                        cache.center_y[i]
                     };
-
-                    // 若该格及其全部 6 个邻格均在图内且皆为建筑，其地表完全被建筑屋顶与外墙封闭，可跳过。
-                    let buried_building = (visual_f & FLAG_BUILDING) != 0
-                        && h.neighbors().iter().all(|&n| cache.is_building(n));
-                    if !buried_building {
-                        // 白天沿用烘焙方向光（配合 unlit 材质）；黑夜走真实 PBR 月光，关闭地表烘焙避免与月光方向冲突。
-                        opaque_mb.set_bake_light(!night);
-                        push_hex_surface_cached(
-                            &mut opaque_mb,
-                            center,
-                            cache.center_y[i],
-                            cache.corner_y[i],
-                            base,
-                            0.0,
-                        );
-                        push_map_skirt_cached(&mut opaque_mb, &cache, h, base, cache.corner_y[i]);
-                    }
-
-                    push_hex_grid_edges(&mut grid_mb, &cache, h, i);
-
-                    if (visual_f & FLAG_WATER) != 0 {
-                        if night {
-                            // 黑夜水体独立为光泽 PBR 网格，呈现深夜月光反光层次。
-                            let shade = if cache.elevations[i] < 0 { 0.80 } else { 1.0 };
-                            water_mb.hex_face(
-                                center,
-                                cache.water_y[i],
-                                HEX_RADIUS * 0.97,
-                                Color::srgb(shade, shade, shade),
-                            );
-                        } else {
-                            opaque_mb.set_bake_light(false);
-                            let color = if cache.elevations[i] < 0 {
-                                water_col_deep
-                            } else {
-                                water_col_normal
-                            };
-                            opaque_mb.hex_face(center, cache.water_y[i], HEX_RADIUS * 0.97, color);
-                        }
-                    }
-
-                    if (visual_f & FLAG_ROAD) != 0 {
-                        opaque_mb.set_bake_light(!night);
-                        let is_bridge = (visual_f & FLAG_BRIDGE) != 0;
-                        let y = if is_bridge {
-                            cache.water_y[i] + 0.55
-                        } else {
-                            cache.center_y[i] + 0.06
-                        };
-                        let color = if is_bridge {
-                            Color::srgb_u8(120, 104, 82)
-                        } else {
-                            Color::srgb_u8(74, 72, 70)
-                        };
-                        opaque_mb.hex_face(center, y, HEX_RADIUS * 0.70, color);
-                    }
-
-                    let custom_trees = custom.is_some_and(|c| c.decor == super::terrain_style::Decor::Tree);
-                    if (visual_f & FLAG_FOREST) != 0 || custom_trees {
-                        let y = cache.center_y[i];
-                        let n = 3 + (hash2(col, row).abs() * 2.0) as i32;
-                        for k in 0..n {
-                            let a = hash2(col + k * 37, row + k * 19) * std::f32::consts::TAU;
-                            let rr = 1.4 + hash2(col * 5 + k, row * 7 + 3) * 2.3;
-                            let px = center.x + a.cos() * rr;
-                            let pz = center.y + a.sin() * rr;
-                            let scale = 0.8 + hash2(col + k, row + k * 3) * 0.55;
-                            let mesh = if (col + row + k) % 3 == 0 {
-                                tree_broad.as_ref()
-                            } else {
-                                tree_pine.as_ref()
-                            };
-                            if let Some(mesh) = mesh {
-                                let transform = Mat4::from_scale_rotation_translation(
-                                    Vec3::splat(scale),
-                                    Quat::from_rotation_y(a * 1.7),
-                                    Vec3::new(px, y + 0.1, pz),
-                                );
-                                opaque_mb.append_mesh_transformed(mesh, transform);
-                            }
-                        }
-                    }
-
-                    let custom_rocks = custom.is_some_and(|c| c.decor == super::terrain_style::Decor::Rock);
-                    if (visual_f & FLAG_OBSTACLE) != 0 || custom_rocks {
-                        let y = cache.center_y[i];
-                        for k in 0..2 {
-                            let a = hash2(col * 11 + k, row * 13 + k * 5) * std::f32::consts::TAU;
-                            let rr = 1.0 + hash2(col + k * 3, row + k) * 2.2;
-                            let px = center.x + a.cos() * rr;
-                            let pz = center.y + a.sin() * rr;
-                            let scale = 0.7 + hash2(col + k, row + 9) * 0.8;
-                            if let Some(mesh) = rock.as_ref() {
-                                let transform = Mat4::from_scale_rotation_translation(
-                                    Vec3::new(scale * 1.3, scale, scale * 1.1),
-                                    Quat::from_rotation_y(a * 2.3),
-                                    Vec3::new(px, y + 0.2, pz),
-                                );
-                                opaque_mb.append_mesh_transformed(mesh, transform);
-                            }
-                        }
-                    }
+                    push_hex_surface_cached(
+                        &mut mb,
+                        center,
+                        y,
+                        cache.corner_y[i],
+                        Color::WHITE,
+                        0.,
+                    );
+                    push_map_skirt_cached(&mut mb, &cache, h, Color::WHITE, cache.corner_y[i]);
                 }
             }
-
-            let use_fast_night = night && !shadows;
-            let terrain_mat = if night {
-                &assets.terrain_material_night
-            } else {
-                &assets.terrain_material
+            let ground = mb.vertex_count();
+            let mut props = scenery::Scenery {
+                atlas: &mut atlas,
+                compact,
+                night,
             };
-            let grid_mat = if night {
-                &assets.grid_material_night
-            } else {
-                &assets.grid_material
-            };
-            if !opaque_mb.is_empty() {
-                if use_fast_night {
-                    // 黑夜无阴影地表/林木无视角相关高光：直接将月光+轮廓补光+天光烘焙进顶点色，
-                    // 复用与白天相同的超轻 unlit 渲染管线，视觉逐项等价且省去全屏逐片元光照开销。
-                    opaque_mb.bake_night_moonlight(
-                        Color::srgb(0.84, 0.90, 0.98),
-                        [0.008, 0.014, 0.025],
+            for row in rows {
+                for col in cols.clone() {
+                    props.cell(
+                        &mut mb,
+                        &cache,
+                        hexmap::axial_from_offset(col, row),
+                        (row * cache.cols + col) as usize,
                     );
                 }
-                let mesh_handle = meshes.add(opaque_mb.build_render_only());
-                let mat = if use_fast_night {
-                    &assets.terrain_material
-                } else {
-                    terrain_mat
-                };
-                commands.spawn((
-                    Name::new(format!("terrain-opaque-{cx}-{cy}")),
-                    Mesh3d(mesh_handle),
-                    MeshMaterial3d(mat.clone()),
-                    Transform::default(),
-                    bevy::pbr::NotShadowCaster,
-                    ChildOf(parent),
-                ));
             }
-            if night && !water_mb.is_empty() {
-                let mesh_handle = meshes.add(water_mb.build_render_only());
-                if use_fast_night {
-                    commands.spawn((
-                        Name::new(format!("terrain-water-{cx}-{cy}")),
-                        Mesh3d(mesh_handle),
-                        MeshMaterial3d(assets.water_night_fast.clone()),
-                        Transform::default(),
-                        bevy::pbr::NotShadowCaster,
-                        ChildOf(parent),
-                    ));
-                } else {
-                    commands.spawn((
-                        Name::new(format!("terrain-water-{cx}-{cy}")),
-                        Mesh3d(mesh_handle),
-                        MeshMaterial3d(assets.water_material_night.clone()),
-                        Transform::default(),
-                        bevy::pbr::NotShadowCaster,
-                        ChildOf(parent),
-                    ));
-                }
+            if night {
+                mb.bake_night_moonlight(Color::srgb(0.91, 0.97, 1.), [0.008, 0.014, 0.025]);
             }
-            if !grid_mb.is_empty() {
-                commands.spawn((
-                    Name::new(format!("terrain-grid-{cx}-{cy}")),
-                    Mesh3d(meshes.add(grid_mb.build_render_only())),
-                    MeshMaterial3d(grid_mat.clone()),
-                    Transform::default(),
-                    bevy::pbr::NotShadowCaster,
-                    ChildOf(parent),
-                ));
-            }
-        }
-    }
-
-    // 2. 地图底座（裙边之下的暗色岩层）
-    let (min, max) = cache.bounds;
-    let center = (min + max) * 0.5;
-    let size = (max - min) + Vec2::splat(HEX_RADIUS * 3.0);
-    commands.spawn((
-        Name::new("terrain-base"),
-        Mesh3d(meshes.add(Cuboid::new(size.x, 10.0, size.y))),
-        MeshMaterial3d(assets.base_material.clone()),
-        Transform::from_xyz(center.x, -7.0, center.y),
-        bevy::pbr::NotShadowCaster,
-        ChildOf(parent),
-    ));
-
-    // 3. 桥梁合并：全部桥面合入 1 个网格、全部护栏合入 1 个网格（替代 3×N 个独立实体与重复 Cuboid）。
-    let mut bridge_decks = MeshBuilder::new().without_baked_light();
-    let mut bridge_rails = MeshBuilder::new().without_baked_light();
-    for row in 0..cache.rows {
-        for col in 0..cache.cols {
-            let i = (row as usize) * (cache.cols as usize) + (col as usize);
-            if (cache.flags[i] & FLAG_BRIDGE) == 0 {
-                continue;
-            }
-            let h = hexmap::axial_from_offset(col, row);
-            let c = hexmap::axial_to_world(h);
-            let y = cache.water_y[i] + 0.28;
-            bridge_decks.box_(
-                Vec3::new(c.x, y, c.y),
-                Vec3::new(HEX_RADIUS * 1.6, 0.32, HEX_RADIUS * 1.15),
-                Color::WHITE,
+            let mut mesh = mb.build_render_only();
+            let positions = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let mut uv = Vec::with_capacity(positions.len());
+            uv.extend(
+                positions[..ground]
+                    .iter()
+                    .map(|p| atlas.uv(Vec2::new(p[0], p[2]))),
             );
-            for side in [-1.0, 1.0] {
-                bridge_rails.box_(
-                    Vec3::new(c.x, y + 0.55, c.y + side * HEX_RADIUS * 0.55),
-                    Vec3::new(HEX_RADIUS * 1.6, 0.18, 0.14),
-                    Color::WHITE,
-                );
-            }
+            uv.resize(positions.len(), [0., 0.]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+            commands.spawn((
+                Name::new(format!("terrain-opaque-{cx}-{cy}")),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(terrain.clone()),
+                Transform::default(),
+                bevy::pbr::NotShadowCaster,
+                ChildOf(parent),
+            ));
         }
     }
-    if !bridge_decks.is_empty() {
-        commands.spawn((
-            Name::new("terrain-bridges-decks"),
-            Mesh3d(meshes.add(bridge_decks.build_render_only())),
-            MeshMaterial3d(assets.bridge_material.clone()),
-            Transform::default(),
-            ChildOf(parent),
-        ));
-    }
-    if !bridge_rails.is_empty() {
-        commands.spawn((
-            Name::new("terrain-bridges-rails"),
-            Mesh3d(meshes.add(bridge_rails.build_render_only())),
-            MeshMaterial3d(assets.metal_material.clone()),
-            Transform::default(),
-            ChildOf(parent),
-        ));
-    }
-
-    // 4. 建筑（单纹理数组材质 + 索引化按区块合并，每区块 1 次绘制调用）
+    images.insert(texture.id(), atlas.image());
+    // 建筑（单纹理数组材质 + 索引化按区块合并，每区块 1 次绘制调用）
     super::buildings::spawn(commands, parent, map, &cache, shadows, assets, meshes);
 
-    // 6. 关键据点 / 大本营：旗帜 + 阵营色地面标记。
+    // 关键据点 / 大本营：旗帜 + 阵营色地面标记。
     for kp in keypoints {
         let h = &kp.hex;
         let center = hexmap::axial_to_world(*h);
@@ -1136,9 +905,8 @@ fn bridge_hexes_fast(cols: i32, rows: i32, flags: &[u8]) -> Vec<Hex> {
             Some((r as usize) * (cols as usize) + (c as usize))
         }
     };
-    let is_water_cr = |c: i32, r: i32| -> bool {
-        idx(c, r).is_some_and(|i| (flags[i] & FLAG_WATER) != 0)
-    };
+    let is_water_cr =
+        |c: i32, r: i32| -> bool { idx(c, r).is_some_and(|i| (flags[i] & FLAG_WATER) != 0) };
     let is_land_cr = |c: i32, r: i32| -> bool {
         idx(c, r).is_some_and(|i| (flags[i] & (FLAG_WATER | FLAG_OBSTACLE)) == 0)
     };
@@ -1168,8 +936,16 @@ fn bridge_hexes_fast(cols: i32, rows: i32, flags: &[u8]) -> Vec<Hex> {
         if row_bounds[r as usize].is_some() {
             continue;
         }
-        let up = if r > 0 { row_bounds[(r - 1) as usize] } else { None };
-        let down = if r + 1 < rows { row_bounds[(r + 1) as usize] } else { None };
+        let up = if r > 0 {
+            row_bounds[(r - 1) as usize]
+        } else {
+            None
+        };
+        let down = if r + 1 < rows {
+            row_bounds[(r + 1) as usize]
+        } else {
+            None
+        };
         let (cmin, cmax) = match (up, down) {
             (Some((a, b)), Some((c, d))) => (a.min(c), b.max(d)),
             (Some(x), None) | (None, Some(x)) => x,
@@ -1263,7 +1039,11 @@ mod tests {
     use super::*;
 
     fn demo_map(cols: i32, rows: i32) -> MapView {
-        let mut map = MapView { cols, rows, ..default() };
+        let mut map = MapView {
+            cols,
+            rows,
+            ..default()
+        };
         for row in 0..rows {
             for col in 0..cols {
                 let h = hexmap::axial_from_offset(col, row);
@@ -1299,7 +1079,11 @@ mod tests {
 
     #[test]
     fn custom_terrain_uses_definition_color_and_height() {
-        let mut map = MapView { cols: 4, rows: 3, ..default() };
+        let mut map = MapView {
+            cols: 4,
+            rows: 3,
+            ..default()
+        };
         let h = hexmap::axial_from_offset(1, 1);
         map.terrain.insert(h, "swamp".into());
         let mut defs = BTreeMap::new();
@@ -1369,10 +1153,9 @@ mod tests {
     #[test]
     fn terrain_and_overlay_meshes_are_built() {
         let map = demo_map(11, 11);
-        let style = super::super::buildings::art::Style::load(
-            &crate::config::resolve_assets_dir(&None),
-        )
-        .unwrap();
+        let style =
+            super::super::buildings::art::Style::load(&crate::config::resolve_assets_dir(&None))
+                .unwrap();
         let terrain = build_terrain_mesh(&map, &style.terrain);
         assert!(terrain.count_vertices() > 0);
         assert!(terrain.indices().is_some());

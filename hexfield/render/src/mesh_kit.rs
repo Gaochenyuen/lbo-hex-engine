@@ -65,6 +65,10 @@ impl MeshBuilder {
         }
     }
 
+    pub(crate) fn vertex_count(&self) -> usize {
+        self.pos.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.idx.is_empty()
     }
